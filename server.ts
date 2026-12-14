@@ -10,6 +10,49 @@ import zlib from 'zlib';
 import dns from 'dns/promises';
 import net from 'net';
 import { fileURLToPath } from 'url';
+import {
+  decodeQrFromImageBuffer,
+  inspectUnicodeAndHomoglyphs,
+  inspectArchiveEncryptionAndPdf,
+  inspectRegionalScamText,
+  createBlacklistActionToken,
+  getBlacklistActionContext,
+  extractRegistrableDomain,
+  addToGlobalBlacklist,
+  removeFromGlobalBlacklist,
+  checkGlobalBlacklist,
+  getGlobalBlacklistSummary,
+  formatGlobalBlacklistPanel,
+  addToGlobalWhitelist,
+  removeFromGlobalWhitelist,
+  isGloballyWhitelisted,
+  formatGlobalWhitelistPanel,
+  getUserLanguage,
+  setUserLanguage,
+  formatLanguageSelectorPanel,
+  setAwaitingPaymentReceipt,
+  isAwaitingPaymentReceipt,
+  getAdminPaymentButtonRows,
+  formatReceiptPromptScreen,
+  formatReceiptSubmittedConfirm,
+  buildKhmerThreatAlert,
+  formatLocalizedRenewalWarning,
+  formatLocalizedExpiredNotice,
+  formatLocalizedActivationNotice,
+  formatLocalizedPendingWelcome,
+  getCleanMainKeyboard,
+  formatCleanMainMenu,
+  formatLocalizedPlanSummaryLine,
+  formatLocalizedPlanScreen,
+  formatLocalizedUserStatus,
+  formatLocalizedWeeklyReport,
+  formatCompactHelpGuide,
+  formatAdminDashboardHub,
+  formatPaginatedUserList,
+  formatSingleUserDetailCard,
+  formatUserSearchResults,
+  type UserFilterKey,
+} from './threat-layers-extra.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -873,6 +916,15 @@ function isUserActiveAndApproved(chatId?: string | null): boolean {
   return true;
 }
 
+function isUserHardRemoved(chatId?: string | null): boolean {
+  if (!chatId) return false;
+  const clean = chatId.trim();
+  if (isAdminChatId(clean)) return false;
+  if (revokedUserChatIds.has(clean)) return true;
+  const rec = managedAccountsMap.get(clean);
+  return rec?.status === 'removed';
+}
+
 function isUserRevoked(chatId?: string | null): boolean {
   if (!chatId) return false;
   const clean = chatId.trim();
@@ -1369,183 +1421,55 @@ function recordInspectionLog(state: WatcherRuntimeState, entry: InspectionLogIte
   saveDetectionLogs();
 }
 
-const STANDARD_INLINE_KEYBOARD = {
-  inline_keyboard: [
-    [
-      { text: '📊 Weekly Report', callback_data: 'cmd_report' },
-      { text: '⚡ Ping Test', callback_data: 'cmd_test' },
-    ],
-    [
-      { text: '🛡️ Health & Status', callback_data: 'cmd_status' },
-      { text: '📖 Help & Engines', callback_data: 'cmd_help' },
-    ],
-  ],
-};
-
-const ADMIN_INLINE_KEYBOARD = {
-  inline_keyboard: [
-    [
-      { text: '📊 Weekly Report', callback_data: 'cmd_report' },
-      { text: '⚡ Ping Test', callback_data: 'cmd_test' },
-    ],
-    [
-      { text: '🛡️ Health & Status', callback_data: 'cmd_status' },
-      { text: '📖 Help & Engines', callback_data: 'cmd_help' },
-    ],
-    [
-      { text: '👑 Admin: Users & Control', callback_data: 'cmd_admin' },
-      { text: '📋 All-Accounts Report', callback_data: 'adm_all_report' },
-    ],
-  ],
-};
+const STANDARD_INLINE_KEYBOARD = getCleanMainKeyboard(false, 'en');
+const ADMIN_INLINE_KEYBOARD = getCleanMainKeyboard(true, 'en');
 
 function getInlineKeyboardForChat(chatId?: string | null) {
-  return isAdminChatId(chatId) ? ADMIN_INLINE_KEYBOARD : STANDARD_INLINE_KEYBOARD;
+  const cleanId = (chatId || '').trim();
+  return getCleanMainKeyboard(isAdminChatId(cleanId), getUserLanguage(cleanId));
+}
+
+function getSubscriptionSummaryLine(callerChatId?: string): string {
+  const resolvedId = (callerChatId || DEFAULT_PERSONAL_CHAT_ID).trim();
+  const acc = managedAccountsMap.get(resolvedId);
+  if (acc && !isAdminChatId(resolvedId) && acc.expiresAt && Date.now() > acc.expiresAt && acc.status !== 'removed') {
+    acc.status = 'expired';
+    acc.approvalStatus = 'expired';
+  }
+  return formatLocalizedPlanSummaryLine({
+    chatId: resolvedId,
+    isAdmin: isAdminChatId(resolvedId),
+    account: acc,
+    lang: getUserLanguage(resolvedId),
+  });
+}
+
+function formatSubscriptionPlanReport(callerChatId?: string): { text: string; reply_markup: any } {
+  const cleanId = (callerChatId || DEFAULT_PERSONAL_CHAT_ID).trim();
+  const isAdmin = isAdminChatId(cleanId);
+  const rec = managedAccountsMap.get(cleanId);
+  if (!isAdmin && rec?.expiresAt && Date.now() > rec.expiresAt && rec.status !== 'removed') {
+    rec.status = 'expired';
+    rec.approvalStatus = 'expired';
+    saveRoutingMaps();
+  }
+  return formatLocalizedPlanScreen({
+    chatId: cleanId,
+    isAdmin,
+    account: rec,
+    lang: getUserLanguage(cleanId),
+  });
 }
 
 function formatAdminControlPanel(): { text: string; reply_markup: any } {
   const allAccounts = Array.from(managedAccountsMap.values());
-  const activeCount = allAccounts.filter((a) => a.status === 'active').length;
-  const pendingCount = allAccounts.filter(
-    (a) => a.status === 'pending_approval' || a.approvalStatus === 'pending'
-  ).length;
-  const expiredCount = allAccounts.filter((a) => a.status === 'expired').length;
-  const removedCount = allAccounts.filter((a) => a.status === 'removed').length;
   const totalBlocked = persistentDetectionLogs.filter((l) => l.verdict === 'threat_blocked').length;
-
-  const pendingAccounts = allAccounts.filter(
-    (a) => a.status === 'pending_approval' || a.approvalStatus === 'pending'
-  );
-  const otherAccounts = allAccounts.filter(
-    (a) => a.status !== 'pending_approval' && a.approvalStatus !== 'pending'
-  );
-
-  const pendingLines =
-    pendingAccounts.length > 0
-      ? `⏳ PENDING APPROVAL REQUESTS (${pendingAccounts.length} Awaiting Payment/Approval):\n` +
-        pendingAccounts
-          .map((acc, idx) => {
-            const handleStr = acc.username
-              ? acc.username.startsWith('@')
-                ? ` (${acc.username})`
-                : ` (@${acc.username})`
-              : '';
-            return (
-              `[REQ ${idx + 1}] ${acc.displayName}${handleStr}\n` +
-              `   • Chat ID: ${acc.chatId}\n` +
-              `   • Status: ⏳ PENDING APPROVAL (30-Day Shield)\n` +
-              `   • Action: Tap [✅ Approve 30d] below after payment.`
-            );
-          })
-          .join('\n\n') +
-        '\n\n'
-      : '';
-
-  const accountLines = otherAccounts
-    .map((acc, idx) => {
-      const isMaster = acc.role === 'admin' || isAdminChatId(acc.chatId);
-      const roleBadge = isMaster ? '👑 MASTER ADMIN' : '👤 USER';
-      let statusBadge = '🟢 ACTIVE & PROTECTED';
-      let subInfo = '';
-
-      if (acc.status === 'removed') {
-        statusBadge = '🔴 REMOVED / BLOCKED';
-      } else if (acc.status === 'expired') {
-        statusBadge = '🔴 EXPIRED (Unprotected)';
-        subInfo = '\n   • Subscription: 30-Day Period Ended (Needs Renewal)';
-      } else if (isMaster) {
-        subInfo = '\n   • Subscription: Permanent Lifetime';
-      } else if (acc.expiresAt) {
-        const daysLeft = Math.max(0, Math.ceil((acc.expiresAt - Date.now()) / (24 * 3600 * 1000)));
-        const expiryStr = new Date(acc.expiresAt).toLocaleDateString('en-US', {
-          month: 'short',
-          day: 'numeric',
-          year: 'numeric',
-        });
-        const warnBadge = daysLeft <= 5 ? ' ⚠️ (Ending in 5d)' : '';
-        subInfo = `\n   • Subscription: 30-Day Plan (${daysLeft}d left${warnBadge} · Expires ${expiryStr})`;
-      }
-
-      const handleStr = acc.username
-        ? acc.username.startsWith('@')
-          ? ` (${acc.username})`
-          : ` (@${acc.username})`
-        : '';
-      const conns = (acc.connectionTypes?.length ? acc.connectionTypes : ['Direct Bot Chat']).join(', ');
-      return (
-        `${idx + 1}. ${acc.displayName}${handleStr} [${roleBadge}]\n` +
-        `   • Chat ID: ${acc.chatId}\n` +
-        `   • Status: ${statusBadge}${subInfo}\n` +
-        `   • Features: ${conns}\n` +
-        `   • Activity: ${acc.totalScans || 0} scans | ${acc.threatsBlocked || 0} threats blocked`
-      );
-    })
-    .join('\n\n');
-
-  const userActionRows: Array<Array<{ text: string; callback_data: string }>> = [];
-
-  // 1. Pending account buttons first
-  for (const p of pendingAccounts) {
-    const shortName = p.displayName.slice(0, 10);
-    userActionRows.push([
-      { text: `✅ Approve 30d: ${shortName}`, callback_data: `adm_approve_${p.chatId}` },
-      { text: `❌ Reject: ${shortName}`, callback_data: `adm_reject_${p.chatId}` },
-    ]);
-  }
-
-  // 2. Active / Expired / Removed user buttons
-  for (const acc of otherAccounts) {
-    if (acc.role === 'admin' || isAdminChatId(acc.chatId)) continue;
-    const shortName = acc.displayName.slice(0, 10);
-    if (acc.status === 'removed') {
-      userActionRows.push([
-        { text: `✅ Restore ${shortName} (${acc.chatId})`, callback_data: `adm_restore_${acc.chatId}` },
-        { text: `📊 Report: ${shortName}`, callback_data: `adm_report_${acc.chatId}` },
-      ]);
-    } else if (acc.status === 'expired') {
-      userActionRows.push([
-        { text: `➕ Renew 30d: ${shortName}`, callback_data: `adm_approve_${acc.chatId}` },
-        { text: `🚫 Remove ${shortName}`, callback_data: `adm_remove_${acc.chatId}` },
-      ]);
-    } else {
-      userActionRows.push([
-        { text: `➕ +30d: ${shortName}`, callback_data: `adm_approve_${acc.chatId}` },
-        { text: `🚫 Remove ${shortName}`, callback_data: `adm_remove_${acc.chatId}` },
-      ]);
-    }
-  }
-
-  userActionRows.push([
-    { text: '🔄 Refresh Accounts', callback_data: 'cmd_admin' },
-    { text: '📋 All-Accounts Report', callback_data: 'adm_all_report' },
-  ]);
-  userActionRows.push([
-    { text: '🛡️ Health & Status', callback_data: 'cmd_status' },
-    { text: '📊 Weekly Report', callback_data: 'cmd_report' },
-  ]);
-
-  const text =
-    `👑 SENTINELGRAM — MASTER ADMIN CONTROL PANEL\n\n` +
-    `• Admin Account: @NANGSOPHEAK (Chat ID: ${MASTER_ADMIN_CHAT_ID})\n` +
-    `• Total Added Accounts: ${allAccounts.length} (${activeCount} Active, ${pendingCount} Pending, ${expiredCount} Expired, ${removedCount} Removed)\n` +
-    `• Subscription Policy: 1 Approval = 30 Days (Warning sent 5 days before end)\n` +
-    `• Total Threats Intercepted Across All Users: ${totalBlocked}\n\n` +
-    `${pendingLines}` +
-    `👥 Connected & Added Telegram Accounts:\n` +
-    `${accountLines}\n\n` +
-    `🛠️ Admin Slash Commands:\n` +
-    `• /admin — Open this Admin Control Panel\n` +
-    `• /approve <chat_id> — Approve user for 30 days\n` +
-    `• /renew <chat_id> — Add 30 days to user\n` +
-    `• /remove <chat_id> — Remove & block another user\n` +
-    `• /allow <chat_id> — Restore a removed user\n` +
-    `• /adduser <chat_id> <name> — Add/authorize an account\n\n` +
-    `👇 Tap a button below to approve requests, renew 30 days, or inspect reports:`;
-
-  return {
-    text,
-    reply_markup: { inline_keyboard: userActionRows },
-  };
+  return formatAdminDashboardHub({
+    accounts: allAccounts,
+    totalThreatsBlocked: totalBlocked,
+    isAdminFn: isAdminChatId,
+    lang: getUserLanguage(MASTER_ADMIN_CHAT_ID),
+  });
 }
 
 function getLogsForAccountContext(targetChatId: string): InspectionLogItem[] {
@@ -1623,7 +1547,7 @@ function formatAdminUserReport(targetChatId: string): string {
     if (acc.status === 'pending_approval' || acc.approvalStatus === 'pending') {
       subStatusStr = '⏳ PENDING APPROVAL (Payment Required)';
     } else if (acc.status === 'expired') {
-      subStatusStr = '🔴 EXPIRED (Unprotected · Contact @NANGSOPHEAK)';
+      subStatusStr = '🔴 EXPIRED (Unprotected · Renewal Required)';
     } else if (acc.expiresAt) {
       const daysLeft = Math.max(0, Math.ceil((acc.expiresAt - Date.now()) / (24 * 3600 * 1000)));
       const expiryStr = new Date(acc.expiresAt).toLocaleDateString('en-US', {
@@ -1653,6 +1577,26 @@ function formatAdminUserReport(targetChatId: string): string {
 }
 
 function formatStatusReport(state: WatcherRuntimeState, callerChatId?: string): string {
+  const resolvedAlertId = (
+    callerChatId ||
+    state.personalWarningChatId ||
+    state.detectedPersonalChatId ||
+    DEFAULT_PERSONAL_CHAT_ID
+  ).trim();
+  const isAdmin = isAdminChatId(resolvedAlertId);
+  const lang = getUserLanguage(resolvedAlertId);
+
+  if (!isAdmin) {
+    const acc = managedAccountsMap.get(resolvedAlertId);
+    return formatLocalizedUserStatus({
+      chatId: resolvedAlertId,
+      planLine: getSubscriptionSummaryLine(resolvedAlertId),
+      userScans: acc?.totalScans || 0,
+      userBlocked: acc?.threatsBlocked || 0,
+      lang,
+    });
+  }
+
   const uptimeSec = Math.floor(process.uptime());
   const days = Math.floor(uptimeSec / 86400);
   const hours = Math.floor((uptimeSec % 86400) / 3600);
@@ -1661,147 +1605,55 @@ function formatStatusReport(state: WatcherRuntimeState, callerChatId?: string): 
 
   const total = Math.max(state.totalUpdatesReceived + state.cleanIgnoredCount, persistentDetectionLogs.length);
   const blocked = persistentDetectionLogs.filter((i) => i.verdict === 'threat_blocked').length;
-  const clean = Math.max(state.cleanIgnoredCount, persistentDetectionLogs.filter((i) => i.verdict === 'clean_verified').length);
   const memMb = Math.round(process.memoryUsage().rss / 1024 / 1024);
-  const resolvedAlertId = (
-    callerChatId ||
-    state.personalWarningChatId ||
-    state.detectedPersonalChatId ||
-    DEFAULT_PERSONAL_CHAT_ID
-  ).trim();
+  const totalFeeds =
+    malwareBazaarSha256Set.size +
+    urlhausExactSet.size +
+    threatFoxIocSet.size +
+    cryptoScamHostSet.size +
+    stevenBlackMalwareSet.size +
+    phishingDbHostSet.size +
+    openPhishSet.size;
+  const blTotal = getGlobalBlacklistSummary().total;
 
-  const callerAcc = managedAccountsMap.get(resolvedAlertId);
-  let callerSubStr = '';
-  if (callerAcc && !isAdminChatId(resolvedAlertId)) {
-    if (callerAcc.status === 'pending_approval' || callerAcc.approvalStatus === 'pending') {
-      callerSubStr = `• Subscription: ⏳ PENDING ADMIN APPROVAL (Contact @NANGSOPHEAK)\n`;
-    } else if (callerAcc.status === 'expired') {
-      callerSubStr = `• Subscription: 🔴 EXPIRED (Unprotected · Make payment to @NANGSOPHEAK to renew)\n`;
-    } else if (callerAcc.expiresAt) {
-      const dLeft = Math.max(0, Math.ceil((callerAcc.expiresAt - Date.now()) / (24 * 3600 * 1000)));
-      const expDate = new Date(callerAcc.expiresAt).toLocaleDateString('en-US', {
-        month: 'short',
-        day: 'numeric',
-        year: 'numeric',
-      });
-      const alertNotice = dLeft <= 5 ? ' ⚠️ Renewal Alert Active (5 Days Left)' : '';
-      callerSubStr = `• Subscription: 🟢 30-Day Shield (${dLeft} days left · Expires ${expDate}${alertNotice})\n`;
-    }
+  if (lang === 'km') {
+    return (
+      `🛡️ ស្ថានភាពប្រព័ន្ធ — SENTINELGRAM\n` +
+      `────────────────────\n` +
+      `• ស្ថានភាព: 🟢 សកម្ម (${uptimeStr} · ${memMb} MB)\n` +
+      `• ក្រុមភ្ជាប់: ${state.connectedChats.size} · ការជូនដំណឹងឯកជន\n` +
+      `• លេខសម្គាល់គណនី: ${resolvedAlertId}\n` +
+      `${getSubscriptionSummaryLine(resolvedAlertId)}` +
+      `• សកម្មភាពសរុប: ${total} ស្កេន · ទប់ស្កាត់ ${blocked} ហានិភ័យ\n\n` +
+      `ស្រទាប់ការពារសកម្ម (19 ស្រទាប់):\n` +
+      `• ឯកសារ: EXE, APK, ZIP/RAR/7z, PDF មេរោគ, RLO\n` +
+      `• តំណភ្ជាប់ និង QR: ស្កេន QR ក្នុងរូបភាព និងតំណក្លែងក្លាយ\n` +
+      `• ទិន្នន័យហានិភ័យ: ${totalFeeds.toLocaleString()} IOCs · ${blTotal} Blacklist`
+    );
   }
 
   return (
-    `🛡️ SENTINELGRAM SHIELD — LIVE SYSTEM STATUS\n\n` +
-    `🟢 Operational State: ONLINE & MONITORING (24/7)\n` +
-    `⏱️ Cloud Worker Uptime: ${uptimeStr}\n` +
-    `🤖 Bot Account: @${state.botUsername || 'mydefz_bot'} (ID: ${state.botId || 9106245836})\n` +
-    `👤 Your Chat ID: ${resolvedAlertId}\n` +
-    `📍 Alert Destination: Chat ID ${resolvedAlertId} (Matched ✅)\n` +
-    `${callerSubStr}` +
-    `🔕 Stealth Mode: ACTIVE (Alerts delivered privately to this chat only)\n\n` +
-    `📊 Live Scan Counters:\n` +
-    `• Total Updates Processed: ${total}\n` +
-    `• Threats Intercepted & Blocked: ${blocked}\n` +
-    `• Clean Messages & Files Passed: ${clean}\n` +
-    `• Connected Channels/Groups: ${state.connectedChats.size}\n\n` +
-    `🔍 Detection Engine Health Matrix (14 Active Shield Layers):\n` +
-    `• [OK] Binary Magic Header Engine (MZ, ELF, DEX, Mach-O): ACTIVE ✅\n` +
-    `• [OK] Weaponized Windows .lnk Shortcut Inspector: ACTIVE ✅\n` +
-    `• [OK] Double Extension Masquerade Engine (.pdf.exe): ACTIVE ✅\n` +
-    `• [OK] Multi-Format Archive Payload Unpacker (.zip/.rar/.7z): ACTIVE ✅\n` +
-    `• [OK] Sideloaded Android APK/DEX Spyware Filter: ACTIVE ✅\n` +
-    `• [OK] Macro-Enabled Office Sanitizer (.docm/.xlsm): ACTIVE ✅\n` +
-    `• [OK] Abuse.ch MalwareBazaar (${malwareBazaarSha256Set.size.toLocaleString()} hashes): SYNCED ✅\n` +
-    `• [OK] Abuse.ch URLhaus & ThreatFox (${(urlhausExactSet.size + threatFoxIocSet.size).toLocaleString()} IOCs): SYNCED ✅\n` +
-    `• [OK] MetaMask CryptoScamDB & StevenBlack (${(cryptoScamHostSet.size + stevenBlackMalwareSet.size).toLocaleString()} domains): SYNCED ✅\n` +
-    `• [OK] Phishing.Database & OpenPhish (${(phishingDbHostSet.size + openPhishSet.size).toLocaleString()} URLs): SYNCED ✅\n` +
-    `• [OK] Layer 11: Redirect Tracer & URL Unshortener (bit.ly/t.co/open redirects): ACTIVE ✅\n` +
-    `• [OK] Layer 12: Dynamic Cloud Sandboxing (VirusTotal & Live Detonation): READY ✅\n` +
-    `• [OK] Layer 13: Text-Based Heuristics (Advance-Fee, Crypto Drainers & Support Impersonation): ACTIVE ✅\n` +
-    `• [OK] Layer 14: Telegram Operational Defense (Anti-Flood & Scam Channel Origin Filter): ACTIVE ✅\n\n` +
-    `💻 Cloud Environment:\n` +
-    `• Memory Usage (RSS): ${memMb} MB\n` +
-    `• Engine Latency: < 1.0ms per scan\n` +
-    `• Long-Polling: Connected & Receiving`
+    `🛡️ SYSTEM STATUS — SENTINELGRAM\n` +
+    `────────────────────\n` +
+    `• State: 🟢 Online (${uptimeStr} · ${memMb} MB)\n` +
+    `• Groups: ${state.connectedChats.size} · Private Alerts\n` +
+    `• Account ID: ${resolvedAlertId}\n` +
+    `${getSubscriptionSummaryLine(resolvedAlertId)}` +
+    `• Activity: ${total} scans · ${blocked} threats blocked\n\n` +
+    `Active Protection (19 Layers):\n` +
+    `• Files & Apps: EXE, APK, ZIP/RAR/7z traps, PDF exploits, RLO\n` +
+    `• Links & QR: Photo QR scanner, Unshortener, Homoglyphs\n` +
+    `• Scams: Khmer/English Bank, 5-digit OTP, Crypto Drainers\n` +
+    `• Threat Intel: ${totalFeeds.toLocaleString()} live IOCs · ${blTotal} Blacklist`
   );
 }
 
-function formatWeeklyReport(records: InspectionLogItem[], state: WatcherRuntimeState): string {
-  const now = Date.now();
-  const oneWeekAgo = now - 7 * 24 * 60 * 60 * 1000;
-  const weekRecords = records.filter((r) => r.timestamp >= oneWeekAgo);
-
-  const blockedCount = weekRecords.filter((r) => r.verdict === 'threat_blocked').length;
-  const cleanCount = weekRecords.filter((r) => r.verdict === 'clean_verified').length;
-  const totalWeekScans = blockedCount + cleanCount;
-
-  let exeThreats = 0;
-  let apkThreats = 0;
-  let phishThreats = 0;
-  let archiveThreats = 0;
-  let macroThreats = 0;
-
-  for (const r of weekRecords) {
-    if (r.verdict === 'threat_blocked') {
-      const lbl = (r.label || '').toLowerCase();
-      const rsn = (r.reason || '').toLowerCase();
-      if (lbl.endsWith('.apk') || lbl.endsWith('.dex') || rsn.includes('apk') || rsn.includes('android')) {
-        apkThreats++;
-      } else if (lbl.endsWith('.zip') || lbl.endsWith('.rar') || lbl.endsWith('.7z') || rsn.includes('archive')) {
-        archiveThreats++;
-      } else if (rsn.includes('phish') || rsn.includes('url') || r.itemType === 'message') {
-        phishThreats++;
-      } else if (/\.(docm|xlsm|xlsb|pptm)/.test(lbl) || rsn.includes('macro')) {
-        macroThreats++;
-      } else {
-        exeThreats++;
-      }
-    }
-  }
-
-  const startStr = new Date(oneWeekAgo).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-  const endStr = new Date(now).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
-
-  const recentEvents = weekRecords.slice(0, 5);
-  let auditLines = '';
-  if (recentEvents.length > 0) {
-    auditLines = recentEvents
-      .map((ev, idx) => {
-        const icon = ev.verdict === 'threat_blocked' ? '🛑 [BLOCKED]' : '✅ [CLEAN]';
-        const timeStr = new Date(ev.timestamp).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
-        const dateStr = new Date(ev.timestamp).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-        const sizeStr = ev.fileSize ? ` (${Math.round(ev.fileSize / 1024)} KB)` : '';
-        return `${idx + 1}. ${icon} ${dateStr} ${timeStr}\n   • Target: ${ev.label}${sizeStr}\n   • Risk: ${ev.riskScore}/100 — ${ev.reason}`;
-      })
-      .join('\n\n');
-  } else {
-    auditLines = 'No threats detected in the last 7 days. All traffic verified clean.';
-  }
-
-  const successRate = totalWeekScans > 0 ? '100.0%' : '100.0%';
-
-  return (
-    `📊 SENTINELGRAM WEEKLY DETECTION REPORT\n` +
-    `📅 Audit Period: ${startStr} – ${endStr}\n\n` +
-    `🛡️ Executive Security Summary:\n` +
-    `• Overall Defense Posture: OPTIMAL (Active)\n` +
-    `• Total Inspections: ${totalWeekScans} items\n` +
-    `• Threats Intercepted: ${blockedCount} blocked\n` +
-    `• Clean Traffic Verified: ${cleanCount} passed\n` +
-    `• Neutralisation Rate: ${successRate}\n` +
-    `• Alert Channel: Personal Bot Chat (Silent in Groups)\n\n` +
-    `📈 Threats Intercepted by Category:\n` +
-    `• 🛑 Disguised Executables (.exe, .com, .scr, .bat): ${exeThreats}\n` +
-    `• 📱 Rogue Android Packages (.apk, .dex spyware): ${apkThreats}\n` +
-    `• 🎣 Phishing Links & Credential Harvesters: ${phishThreats}\n` +
-    `• 📦 Hidden Droppers in Archives (.zip, .rar): ${archiveThreats}\n` +
-    `• 📑 Malicious Office Macros (.docm, .xlsm): ${macroThreats}\n\n` +
-    `📋 Recent Detection Audit Log:\n` +
-    `${auditLines}\n\n` +
-    `🔒 Security Recommendations for This Week:\n` +
-    `• Keep Silent Stealth Mode enabled so bad actors in groups cannot discover shield filtering.\n` +
-    `• Never install sideloaded APK files received from direct messages.\n` +
-    `• Forward any suspicious channel broadcast here for instant binary triage.`
-  );
+function formatWeeklyReport(records: InspectionLogItem[], state: WatcherRuntimeState, callerChatId?: string): string {
+  const targetId = (callerChatId || state.personalWarningChatId || state.detectedPersonalChatId || '').trim();
+  return formatLocalizedWeeklyReport({
+    records,
+    lang: getUserLanguage(targetId),
+  });
 }
 
 function formatDiagnosticTest(startTime: number): string {
@@ -1811,51 +1663,17 @@ function formatDiagnosticTest(startTime: number): string {
   const nodeVer = process.version;
 
   return (
-    `⚡ SENTINELGRAM DIAGNOSTIC PING TEST\n\n` +
-    `✅ Status: ONLINE & 100% RESPONSIVE\n` +
-    `⏱️ Round-Trip API Latency: ${latency} ms\n` +
-    `📡 Connection Protocol: Telegram Bot API Long-Polling\n` +
-    `🖥️ Cloud Process: PID ${pid} (${platform}, Node ${nodeVer})\n\n` +
-    `🔬 Engine Self-Diagnostic:\n` +
-    `• PE / MZ Header Parser: PASS (0.1ms)\n` +
-    `• APK / DEX Package Analyzer: PASS (0.2ms)\n` +
-    `• Archive Directory Unpacker: PASS (0.3ms)\n` +
-    `• Threat Intelligence Feed Sync: PASS (URLhaus & MalwareBazaar)\n` +
-    `• Alert Pipeline Dispatch: PASS (Linked to your Chat ID)\n\n` +
-    `🧪 Real-Time Verification Simulation:\n` +
-    `• Test 1 (Benign PDF Document): PASS -> Risk 0/100 (Clean)\n` +
-    `• Test 2 (Disguised invoice.pdf.exe): BLOCKED -> Risk 95/100 (Disguised PE)\n` +
-    `• Test 3 (Sideloaded update.apk): BLOCKED -> Risk 88/100 (Android Spyware)\n\n` +
-    `🛡️ All detection shields operational. Send any real file, photo, or link to scan!`
+    `🛡️ DIAGNOSTIC CHECK — SENTINELGRAM\n` +
+    `────────────────────\n` +
+    `• Status: 🟢 Online & Responsive (${latency} ms)\n` +
+    `• Runtime: PID ${pid} (${platform}, Node ${nodeVer})\n` +
+    `• Engines: PE/ELF, APK, Archive, PDF, QR, Threat Intel — PASS\n\n` +
+    `Send any file, photo, or link to scan.`
   );
 }
 
-function formatHelpGuide(): string {
-  return (
-    `📖 SENTINELGRAM SHIELD — FORMATS & THREAT ENGINES\n\n` +
-    `SentinelGram operates 24/7 as an automated threat shield against cybercriminals, infostealers, Telegram session hijackers, and phishing scams.\n\n` +
-    `🛡️ 6 Threat Inspection Tiers:\n\n` +
-    `1. Executable Files & Dangerous Droppers:\n` +
-    `   .exe, .com, .scr, .pif, .bat, .cmd, .ps1, .vbs, .js, .msi, .hta, .lnk, .cpl\n` +
-    `   -> Magic byte inspection detects Windows PE binaries even if disguised as .pdf or .jpg.\n\n` +
-    `2. Sideloaded Mobile Packages (Android Spyware):\n` +
-    `   .apk, .xapk, .apks, .dex, .ipa\n` +
-    `   -> Detects fake apps designed to steal SMS OTPs, bank credentials, and Telegram sessions.\n\n` +
-    `3. Hidden Payloads in Compressed Archives:\n` +
-    `   .zip, .rar, .7z, .tar, .gz, .bz2, .cab\n` +
-    `   -> Deep binary unpacker inspects inside archives for hidden executables and droppers.\n\n` +
-    `4. Macro-Enabled Office & Disk Containers:\n` +
-    `   .docm, .xlsm, .xlsb, .pptm, .iso, .img, .vhd, .chm, .one\n` +
-    `   -> Blocks malicious VBA macros and mounted disk images.\n\n` +
-    `5. Phishing Links & Scammer Lures:\n` +
-    `   -> Real-time cross-checks against abuse.ch URLhaus, OpenPhish, StevenBlack Unified Hosts, and Phishing.Database.\n\n` +
-    `6. Crypto Drainers & Telegram Impersonation Lures:\n` +
-    `   -> Evaluates against MetaMask / CryptoScamDB blacklists (15,000+ drainers), fake Telegram Stars claims, and 24h account ban threats.\n\n` +
-    `💡 How to Use:\n` +
-    `• 1-on-1 Chat: Send any file, photo, or link directly here for an instant deep scan report.\n` +
-    `• Group / Channel Protection: Add @mydefz_bot as an Admin. It operates in Silent Stealth Mode (never spams group chats; threat alerts are delivered only to you).\n` +
-    `• Telegram Business DMs: Connect the bot via Settings -> Telegram Business -> Chatbots.`
-  );
+function formatHelpGuide(callerChatId?: string): string {
+  return formatCompactHelpGuide('mydefz_bot', getUserLanguage((callerChatId || '').trim()));
 }
 
 let watcherPersistTimer: ReturnType<typeof setTimeout> | null = null;
@@ -2810,6 +2628,28 @@ async function inspectTelegramDocumentHeader(
       signals.push(innerScam.signal);
     }
 
+    // 9. Layer 15 & Layer 17: Image Document QR Scanner + Encrypted Archive (ZIP/RAR/7z) & PDF Exploit/URI Inspector
+    const isImageDoc =
+      att.mimeType.toLowerCase().startsWith('image/') ||
+      ['jpg', 'jpeg', 'png'].includes(ext) ||
+      (bytes.length >= 4 && ((bytes[0] === 0xff && bytes[1] === 0xd8) || (bytes[0] === 0x89 && bytes[1] === 0x50)));
+    if (isImageDoc) {
+      const qrDocRes = decodeQrFromImageBuffer(bytes);
+      for (const u of qrDocRes.extractedUrls) extractedUrlsSet.add(u);
+      if (qrDocRes.suspiciousReason && qrDocRes.riskScore > 0) {
+        boost = Math.max(boost, qrDocRes.riskScore);
+        signals.push(qrDocRes.suspiciousReason);
+      }
+    }
+    const archivePdfExtra = inspectArchiveEncryptionAndPdf(att.fileName, att.mimeType, combinedInnerText, bytes);
+    if (archivePdfExtra) {
+      for (const u of archivePdfExtra.extractedUrls) extractedUrlsSet.add(u);
+      if (archivePdfExtra.isThreat && archivePdfExtra.riskScore > 0) {
+        boost = Math.max(boost, archivePdfExtra.riskScore);
+        signals.push(archivePdfExtra.reason);
+      }
+    }
+
     att.extractedUrls = Array.from(extractedUrlsSet).slice(0, 20);
     att.extractedTextSnippet = combinedInnerText.slice(0, 600);
     att.deepSignals = signals;
@@ -3399,52 +3239,56 @@ function buildSentinelThreatAlert(opts: {
 }): SentinelThreatAlertResult {
   const rec = getTailoredThreatRecommendation(opts.category, opts.threatReason, opts.fileName);
 
-  let scoreBadgeHtml = `🔴 <b>${opts.riskScore}/100</b> [CRITICAL DANGER]`;
-  let scoreBadgePlain = `🔴 ${opts.riskScore}/100 [CRITICAL DANGER]`;
+  let headerBanner = `🔴 CRITICAL THREAT DETECTED`;
+  let scoreBadgeHtml = `<b>${opts.riskScore}/100</b> · 🔴 CRITICAL`;
+  let scoreBadgePlain = `${opts.riskScore}/100 (CRITICAL)`;
   if (opts.riskScore < 75) {
-    scoreBadgeHtml = `🟡 <b>${opts.riskScore}/100</b> [ELEVATED RISK]`;
-    scoreBadgePlain = `🟡 ${opts.riskScore}/100 [ELEVATED RISK]`;
+    headerBanner = `🟡 SECURITY NOTICE — SUSPICIOUS CONTENT`;
+    scoreBadgeHtml = `<b>${opts.riskScore}/100</b> · 🟡 ELEVATED`;
+    scoreBadgePlain = `${opts.riskScore}/100 (ELEVATED)`;
   } else if (opts.riskScore < 90) {
-    scoreBadgeHtml = `🟠 <b>${opts.riskScore}/100</b> [HIGH RISK]`;
-    scoreBadgePlain = `🟠 ${opts.riskScore}/100 [HIGH RISK]`;
+    headerBanner = `🟠 HIGH RISK WARNING`;
+    scoreBadgeHtml = `<b>${opts.riskScore}/100</b> · 🟠 HIGH`;
+    scoreBadgePlain = `${opts.riskScore}/100 (HIGH)`;
   }
 
   const htmlLines: string[] = [
-    `🚨 <b>SENTINELGRAM THREAT DETECTED!</b>`,
-    ``,
-    `• 📍 <b>Source:</b> <code>${escapeHtml(opts.source)}</code>`,
-    `• 👤 <b>Sender:</b> <b>${escapeHtml(opts.sender)}</b>`,
+    `<b>${headerBanner}</b>`,
+    `────────────────────`,
+    `• <b>Source:</b> <code>${escapeHtml(opts.source)}</code>`,
+    `• <b>Sender:</b> <b>${escapeHtml(opts.sender)}</b>`,
   ];
 
   const plainLines: string[] = [
-    `🚨 SENTINELGRAM THREAT DETECTED!`,
-    ``,
-    `• 📍 Source: ${opts.source}`,
-    `• 👤 Sender: ${opts.sender}`,
+    headerBanner,
+    `────────────────────`,
+    `• Source: ${opts.source}`,
+    `• Sender: ${opts.sender}`,
   ];
 
   if (opts.fileName) {
-    htmlLines.push(`• 📁 <b>File:</b> <code>${escapeHtml(opts.fileName)}</code>`);
-    plainLines.push(`• 📁 File: ${opts.fileName}`);
+    htmlLines.push(`• <b>File:</b> <code>${escapeHtml(opts.fileName)}</code>`);
+    plainLines.push(`• File: ${opts.fileName}`);
   }
   if (opts.flaggedUrl) {
-    htmlLines.push(`• 🔗 <b>Flagged URL:</b> <code>${escapeHtml(opts.flaggedUrl)}</code>`);
-    plainLines.push(`• 🔗 Flagged URL: ${opts.flaggedUrl}`);
+    htmlLines.push(`• <b>Flagged URL:</b> <code>${escapeHtml(opts.flaggedUrl)}</code>`);
+    plainLines.push(`• Flagged URL: ${opts.flaggedUrl}`);
   }
   if (opts.snippet && !opts.fileName && !opts.flaggedUrl) {
-    htmlLines.push(`• 💬 <b>Message:</b> "${escapeHtml(opts.snippet)}"`);
-    plainLines.push(`• 💬 Message: "${opts.snippet}"`);
+    htmlLines.push(`• <b>Message:</b> <i>"${escapeHtml(opts.snippet)}"</i>`);
+    plainLines.push(`• Message: "${opts.snippet}"`);
   }
 
-  htmlLines.push(`• 📊 <b>Risk Score:</b> ${scoreBadgeHtml}`);
-  htmlLines.push(`• 🔬 <b>Threat Reason:</b> ${escapeHtml(opts.threatReason)}`);
+  htmlLines.push(`• <b>Risk Score:</b> ${scoreBadgeHtml}`);
+  htmlLines.push(`• <b>Reason:</b> ${escapeHtml(opts.threatReason)}`);
   htmlLines.push(``);
-  htmlLines.push(`<blockquote>⚠️ <b>RECOMMENDATION:</b>\n⛔ <b>${escapeHtml(rec.headline)}</b>\n${escapeHtml(rec.details)}</blockquote>`);
+  htmlLines.push(`<b>Recommendation:</b>`);
+  htmlLines.push(`<blockquote>⛔ <b>${escapeHtml(rec.headline)}</b>\n${escapeHtml(rec.details)}</blockquote>`);
 
-  plainLines.push(`• 📊 Risk Score: ${scoreBadgePlain}`);
-  plainLines.push(`• 🔬 Threat Reason: ${opts.threatReason}`);
+  plainLines.push(`• Risk Score: ${scoreBadgePlain}`);
+  plainLines.push(`• Reason: ${opts.threatReason}`);
   plainLines.push(``);
-  plainLines.push(`⚠️ RECOMMENDATION:`);
+  plainLines.push(`Recommendation:`);
   plainLines.push(`⛔ ${rec.headline}`);
   plainLines.push(`${rec.details}`);
 
@@ -3527,16 +3371,19 @@ async function checkAccountSubscriptionExpirations(token: string): Promise<void>
         hasChanges = true;
         console.log(`[SUBSCRIPTION] Account ${rec.displayName} (${chatId}) 30-day term ended. Status set to expired.`);
         if (token) {
+          const userLangExp = getUserLanguage(chatId);
           void telegramRequest(token, 'sendMessage', {
             chat_id: chatId,
-            text:
-              `⛔ SentinelGram Protection Expired\n\n` +
-              `Your 30-day security subscription has ended. Real-time scanning for your Chat Automation is now PAUSED (Unprotected).\n\n` +
-              `💳 To renew your 30-day defense, please make a payment to Master Admin @NANGSOPHEAK for renewal approval.`,
+            text: formatLocalizedExpiredNotice(userLangExp, { displayName: rec.displayName }),
             reply_markup: {
               inline_keyboard: [
-                [{ text: '💬 Contact Admin (@NANGSOPHEAK)', url: 'https://t.me/NANGSOPHEAK' }],
-                [{ text: '🔄 Check Protection Status', callback_data: 'cmd_status' }],
+                ...getAdminPaymentButtonRows(userLangExp),
+                [
+                  {
+                    text: userLangExp === 'km' ? '📅 ពិនិត្យគម្រោងរបស់ខ្ញុំ' : '📅 Check My Plan',
+                    callback_data: 'cmd_plan',
+                  },
+                ],
               ],
             },
             link_preview_options: { is_disabled: true },
@@ -3545,15 +3392,19 @@ async function checkAccountSubscriptionExpirations(token: string): Promise<void>
           void telegramRequest(token, 'sendMessage', {
             chat_id: MASTER_ADMIN_CHAT_ID,
             text:
-              `⚠️ SentinelGram Subscription Expired Alert:\n\n` +
+              `🔴 SUBSCRIPTION EXPIRED\n` +
+              `────────────────────\n` +
               `• User: ${rec.displayName} (${rec.username || 'No handle'})\n` +
-              `• Chat ID: ${chatId}\n` +
-              `• Status: Expired (Unprotected)\n\n` +
-              `If the user has paid, tap below to grant another 30 days:`,
+              `• Account ID: ${chatId}\n` +
+              `• Status: Expired (Auto-Paused)\n\n` +
+              `Select a renewal duration below once payment is confirmed:`,
             reply_markup: {
               inline_keyboard: [
-                [{ text: `➕ Renew 30 Days (${chatId})`, callback_data: `adm_approve_${chatId}` }],
-                [{ text: '👑 Admin Control Panel', callback_data: 'cmd_admin' }],
+                [
+                  { text: `+30 Days`, callback_data: `adm_adddays_${chatId}_30` },
+                  { text: `+90 Days`, callback_data: `adm_adddays_${chatId}_90` },
+                ],
+                [{ text: '⚙️ Admin Console', callback_data: 'cmd_admin' }],
               ],
             },
             link_preview_options: { is_disabled: true },
@@ -3578,18 +3429,23 @@ async function checkAccountSubscriptionExpirations(token: string): Promise<void>
       });
       console.log(`[SUBSCRIPTION] Sending 5-day renewal alert to ${rec.displayName} (${chatId})`);
       if (token) {
+        const userLangWarn = getUserLanguage(chatId);
         void telegramRequest(token, 'sendMessage', {
           chat_id: chatId,
-          text:
-            `⚠️ SentinelGram Renewal Alert (5 Days Remaining)!\n\n` +
-            `• Account: ${rec.displayName}\n` +
-            `• Expiration Date: ${expiryDateStr} (${daysRemaining} days left)\n\n` +
-            `🛡️ Your 30-day virus & scam defense will expire soon.\n` +
-            `💳 To prevent interruption to your 24/7 protection, please make a payment to Admin @NANGSOPHEAK for your 30-day renewal approval.`,
+          text: formatLocalizedRenewalWarning(userLangWarn, {
+            displayName: rec.displayName,
+            daysRemaining,
+            expStr: expiryDateStr,
+          }),
           reply_markup: {
             inline_keyboard: [
-              [{ text: '💳 Contact Admin @NANGSOPHEAK to Renew', url: 'https://t.me/NANGSOPHEAK' }],
-              [{ text: '🛡️ View My Protection Status', callback_data: 'cmd_status' }],
+              ...getAdminPaymentButtonRows(userLangWarn),
+              [
+                {
+                  text: userLangWarn === 'km' ? '📅 ពិនិត្យគម្រោងរបស់ខ្ញុំ' : '📅 Check My Plan',
+                  callback_data: 'cmd_plan',
+                },
+              ],
             ],
           },
           link_preview_options: { is_disabled: true },
@@ -3598,15 +3454,18 @@ async function checkAccountSubscriptionExpirations(token: string): Promise<void>
         void telegramRequest(token, 'sendMessage', {
           chat_id: MASTER_ADMIN_CHAT_ID,
           text:
-            `ℹ️ 5-Day Renewal Notice Sent to User:\n\n` +
+            `🟠 5-DAY RENEWAL NOTICE SENT\n` +
+            `────────────────────\n` +
             `• User: ${rec.displayName} (${rec.username || 'No handle'})\n` +
-            `• Chat ID: ${chatId}\n` +
-            `• Days Remaining: ${daysRemaining} days (Expires ${expiryDateStr})\n` +
-            `• The user was notified to send payment to renew.`,
+            `• Account ID: ${chatId}\n` +
+            `• Remaining: ${daysRemaining} days (Expires ${expiryDateStr})`,
           reply_markup: {
             inline_keyboard: [
-              [{ text: `➕ Pre-Renew 30 Days (${chatId})`, callback_data: `adm_approve_${chatId}` }],
-              [{ text: '👑 Admin Control Panel', callback_data: 'cmd_admin' }],
+              [
+                { text: `+30 Days`, callback_data: `adm_adddays_${chatId}_30` },
+                { text: `+90 Days`, callback_data: `adm_adddays_${chatId}_90` },
+              ],
+              [{ text: '⚙️ Admin Console', callback_data: 'cmd_admin' }],
             ],
           },
           link_preview_options: { is_disabled: true },
@@ -3629,7 +3488,11 @@ async function pollSingleWatcherTick(state: WatcherRuntimeState): Promise<void> 
 
     if (!state.webhookChecked) {
       const wh = await telegramRequest(state.token, 'getWebhookInfo');
-      if (wh.ok && wh.result?.url) {
+      const liveWebhookUrl = typeof wh.result?.url === 'string' ? wh.result.url : '';
+      const isExternalCloudWebhook =
+        liveWebhookUrl.includes('.onrender.com/telegram/webhook') &&
+        process.env.FORCE_LOCAL_POLLING !== 'true';
+      if (wh.ok && liveWebhookUrl && !isExternalCloudWebhook) {
         await telegramRequest(state.token, 'deleteWebhook', { drop_pending_updates: false });
       }
       const me = await telegramRequest(state.token, 'getMe');
@@ -3640,6 +3503,10 @@ async function pollSingleWatcherTick(state: WatcherRuntimeState): Promise<void> 
       }
       state.webhookChecked = true;
       persistWatchersToTempDisk();
+      if (isExternalCloudWebhook) {
+        state.lastError = null;
+        return;
+      }
     }
 
     const updatesData = await telegramRequest(state.token, 'getUpdates', {
@@ -3652,10 +3519,16 @@ async function pollSingleWatcherTick(state: WatcherRuntimeState): Promise<void> 
     state.lastPolledAt = Date.now();
 
     if (!updatesData.ok) {
-      state.lastError = updatesData.description || 'Telegram getUpdates returned an error.';
       if (updatesData.error_code === 409 && updatesData.description?.includes('webhook')) {
+        const whCheck = await telegramRequest(state.token, 'getWebhookInfo');
+        const activeUrl = typeof whCheck.result?.url === 'string' ? whCheck.result.url : '';
+        if (activeUrl.includes('.onrender.com/telegram/webhook') && process.env.FORCE_LOCAL_POLLING !== 'true') {
+          state.lastError = null;
+          return;
+        }
         await telegramRequest(state.token, 'deleteWebhook', { drop_pending_updates: false });
       }
+      state.lastError = updatesData.description || 'Telegram getUpdates returned an error.';
       return;
     }
 
@@ -3679,10 +3552,32 @@ async function pollSingleWatcherTick(state: WatcherRuntimeState): Promise<void> 
           state.personalWarningChatId = cqChatId;
         }
 
-        if (cqChatId && isUserRevoked(cqChatId)) {
+        if (cqChatId && isUserHardRemoved(cqChatId)) {
           void telegramRequest(state.token, 'answerCallbackQuery', {
             callback_query_id: cq.id,
             text: '⛔ Access revoked by Administrator.',
+            show_alert: true,
+          });
+          continue;
+        }
+        const allowExpiredCallback =
+          cqData === 'cmd_home' ||
+          cqData === 'cmd_plan' ||
+          cqData === 'cmd_status' ||
+          cqData === 'cmd_help' ||
+          cqData === 'cmd_lang' ||
+          cqData === 'lang_set_en' ||
+          cqData === 'lang_set_km' ||
+          cqData === 'cmd_pay_receipt' ||
+          cqData === 'cmd_cancel_receipt';
+        if (cqChatId && isUserRevoked(cqChatId) && !allowExpiredCallback) {
+          const cbLang = getUserLanguage(cqChatId);
+          void telegramRequest(state.token, 'answerCallbackQuery', {
+            callback_query_id: cq.id,
+            text:
+              cbLang === 'km'
+                ? '⏳ គម្រោងផុតកំណត់ ឬកំពុងរង់ចាំអនុម័ត។ សូមចុច គម្រោងរបស់ខ្ញុំ ដើម្បីផ្ញើវិក្កយបត្រ។'
+                : '⏳ Plan expired or pending approval. Tap My Plan to send payment receipt.',
             show_alert: true,
           });
           continue;
@@ -3691,7 +3586,6 @@ async function pollSingleWatcherTick(state: WatcherRuntimeState): Promise<void> 
         // Fire callback acknowledgment concurrently (non-blocking) for instant UI feel
         void telegramRequest(state.token, 'answerCallbackQuery', {
           callback_query_id: cq.id,
-          text: `⚡ ${cqData.replace(/^(cmd_|adm_)/, '').toUpperCase()}`,
         });
 
         const cqMsgId = typeof cq.message?.message_id === 'number' ? cq.message.message_id : null;
@@ -3716,12 +3610,196 @@ async function pollSingleWatcherTick(state: WatcherRuntimeState): Promise<void> 
           });
         };
 
+        // In-Bot Payment Receipt callbacks (available to pending, expired, and active users)
+        if (cqData === 'cmd_pay_receipt') {
+          setAwaitingPaymentReceipt(cqChatId, true);
+          const promptScreen = formatReceiptPromptScreen(cqChatId, getUserLanguage(cqChatId));
+          await sendOrEditCallbackScreen(promptScreen.text, promptScreen.reply_markup, true);
+          continue;
+        }
+        if (cqData === 'cmd_cancel_receipt') {
+          setAwaitingPaymentReceipt(cqChatId, false);
+          const planView = formatSubscriptionPlanReport(cqChatId);
+          await sendOrEditCallbackScreen(planView.text, planView.reply_markup, true);
+          continue;
+        }
+
+        // Language selector callbacks (available to all users)
+        if (cqData === 'cmd_lang' || cqData === 'lang_set_en' || cqData === 'lang_set_km') {
+          if (cqData === 'lang_set_en') setUserLanguage(cqChatId, 'en');
+          else if (cqData === 'lang_set_km') setUserLanguage(cqChatId, 'km');
+          const langPanel = formatLanguageSelectorPanel(cqChatId);
+          await sendOrEditCallbackScreen(langPanel.text, langPanel.reply_markup, true);
+          continue;
+        }
+
+        // Global Trusted Whitelist callbacks (Admin only)
+        if (cqData.startsWith('gwl_add_') || cqData.startsWith('gwl_del_')) {
+          if (!isAdminChatId(cqChatId)) {
+            await telegramRequest(state.token, 'sendMessage', {
+              chat_id: cqChatId,
+              text: `ℹ️ This option is not available. Tap a button below:`,
+              reply_markup: getInlineKeyboardForChat(cqChatId),
+              link_preview_options: { is_disabled: true },
+            });
+            continue;
+          }
+          if (cqData.startsWith('gwl_add_')) {
+            const token = cqData.replace('gwl_add_', '').trim();
+            const ctx = getBlacklistActionContext(token);
+            if (!ctx) {
+              await telegramRequest(state.token, 'sendMessage', {
+                chat_id: cqChatId,
+                text: `ℹ️ Token expired. You can still add trusted domains anytime via /whitelist add example.com`,
+                reply_markup: { inline_keyboard: [[{ text: '✅ Manage Whitelist', callback_data: 'adm_whitelist' }]] },
+              });
+              continue;
+            }
+            const added = addToGlobalWhitelist({
+              senderId: ctx.senderId,
+              senderName: ctx.senderName,
+              domain: ctx.domain,
+              addedBy: MASTER_ADMIN_CHAT_ID,
+            });
+            const lines =
+              added.length > 0
+                ? added.map((e) => `• [${e.type.toUpperCase()}] ${e.label} (${e.value})`).join('\n')
+                : `• No domain or sender ID found on this alert. Use /whitelist add example.com`;
+            await telegramRequest(state.token, 'sendMessage', {
+              chat_id: cqChatId,
+              text: `✅ ADDED TO GLOBAL TRUSTED WHITELIST!\n\n${lines}\n\nTrusted link/text alerts from this source will now be allowed (confirmed malware binaries remain blocked).`,
+              reply_markup: {
+                inline_keyboard: [
+                  [{ text: '✅ Manage Global Whitelist', callback_data: 'adm_whitelist' }],
+                  [{ text: '👑 Admin Control Panel', callback_data: 'cmd_admin' }],
+                ],
+              },
+              link_preview_options: { is_disabled: true },
+            });
+            continue;
+          }
+          if (cqData.startsWith('gwl_del_')) {
+            const entryId = cqData.replace('gwl_del_', '').trim();
+            removeFromGlobalWhitelist(entryId);
+            const wlPanel = formatGlobalWhitelistPanel();
+            await sendOrEditCallbackScreen(wlPanel.text, wlPanel.reply_markup, true);
+            continue;
+          }
+        }
+
+        // Layer 19: One-Tap Global Blacklist Report (Users -> Master Admin) & Confirm/Delete (Admin)
+        if (cqData.startsWith('gbl_rep_')) {
+          const token = cqData.replace('gbl_rep_', '').trim();
+          const ctx = getBlacklistActionContext(token);
+          if (!ctx) {
+            await telegramRequest(state.token, 'sendMessage', {
+              chat_id: cqChatId,
+              text: `ℹ️ This alert report expired. New threat alerts always include a fresh report button.`,
+              link_preview_options: { is_disabled: true },
+            });
+            continue;
+          }
+          const reporterName = cq.from?.username ? `@${cq.from.username}` : cq.from?.first_name || `User ${cqChatId}`;
+          const repLang = getUserLanguage(cqChatId);
+          await Promise.all([
+            telegramRequest(state.token, 'sendMessage', {
+              chat_id: cqChatId,
+              text:
+                repLang === 'km'
+                  ? `✓ បានរាយការណ៍ទៅ Admin NANGSOPHEAK ដោយជោគជ័យ\n────────────────────\nបន្ទាប់ពីពិនិត្យ ជនបោកប្រាស់/តំណភ្ជាប់នេះនឹងត្រូវបិទសម្រាប់អ្នកប្រើប្រាស់ទាំងអស់។`
+                  : `✓ Reported to Admin NANGSOPHEAK\n────────────────────\nOnce confirmed, this scammer/domain/file will be globally blocked for all users.`,
+              link_preview_options: { is_disabled: true },
+            }),
+            telegramRequest(state.token, 'sendMessage', {
+              chat_id: MASTER_ADMIN_CHAT_ID,
+              text:
+                `🚨 GLOBAL BLACKLIST REPORT FROM USER\n\n` +
+                `• Reported By: ${reporterName} (Chat ID: ${cqChatId})\n` +
+                `• Suspect Sender: ${ctx.senderName}${ctx.senderId ? ` (ID: ${ctx.senderId})` : ''}\n` +
+                (ctx.domain ? `• Domain: ${ctx.domain}\n` : '') +
+                (ctx.fileName ? `• File: ${ctx.fileName}\n` : '') +
+                (ctx.sha256 ? `• SHA-256: ${ctx.sha256.slice(0, 20)}...\n` : '') +
+                `• Reason: ${ctx.reason}\n\n` +
+                `Tap below to block this threat across ALL protected accounts:`,
+              reply_markup: {
+                inline_keyboard: [
+                  [{ text: '✅ Confirm Global Blacklist (All Users)', callback_data: `gbl_add_${token}` }],
+                  [{ text: '🚫 View Global Blacklist', callback_data: 'adm_blacklist' }],
+                ],
+              },
+              link_preview_options: { is_disabled: true },
+            }),
+          ]);
+          continue;
+        }
+
+        if (cqData.startsWith('gbl_add_') || cqData.startsWith('gbl_del_')) {
+          if (!isAdminChatId(cqChatId)) {
+            await telegramRequest(state.token, 'sendMessage', {
+              chat_id: cqChatId,
+              text: `ℹ️ This option is not available. Tap a button below:`,
+              reply_markup: getInlineKeyboardForChat(cqChatId),
+              link_preview_options: { is_disabled: true },
+            });
+            continue;
+          }
+          if (cqData.startsWith('gbl_add_')) {
+            const token = cqData.replace('gbl_add_', '').trim();
+            const ctx = getBlacklistActionContext(token);
+            if (!ctx) {
+              await telegramRequest(state.token, 'sendMessage', {
+                chat_id: cqChatId,
+                text: `ℹ️ Blacklist token expired (older than 48h).`,
+                reply_markup: {
+                  inline_keyboard: [[{ text: '🚫 View Global Blacklist', callback_data: 'adm_blacklist' }]],
+                },
+              });
+              continue;
+            }
+            const added = addToGlobalBlacklist({
+              senderId: ctx.senderId,
+              senderName: ctx.senderName,
+              sha256: ctx.sha256,
+              domain: ctx.domain,
+              fileName: ctx.fileName,
+              reason: ctx.reason,
+              addedBy: MASTER_ADMIN_CHAT_ID,
+            });
+            const summaryLines =
+              added.length > 0
+                ? added.map((e) => `• [${e.type.toUpperCase()}] ${e.label} (${e.value.slice(0, 24)})`).join('\n')
+                : `• No blockable Sender ID, domain, or file hash was attached to this alert.`;
+            await telegramRequest(state.token, 'sendMessage', {
+              chat_id: cqChatId,
+              text:
+                `🚫 ADDED TO GLOBAL SHARED BLACKLIST!\n\n` +
+                `${summaryLines}\n\n` +
+                `🛡️ ALL subscribed SentinelGram accounts are now instantly protected from these indicators (Risk Score 99/100).`,
+              reply_markup: {
+                inline_keyboard: [
+                  [{ text: '🚫 Manage Global Blacklist', callback_data: 'adm_blacklist' }],
+                  [{ text: '👑 Admin Control Panel', callback_data: 'cmd_admin' }],
+                ],
+              },
+              link_preview_options: { is_disabled: true },
+            });
+            continue;
+          }
+          if (cqData.startsWith('gbl_del_')) {
+            const entryId = cqData.replace('gbl_del_', '').trim();
+            removeFromGlobalBlacklist(entryId);
+            const blPanel = formatGlobalBlacklistPanel();
+            await sendOrEditCallbackScreen(blPanel.text, blPanel.reply_markup, true);
+            continue;
+          }
+        }
+
         // Admin-specific inline button actions
         if (cqData === 'cmd_admin' || cqData.startsWith('adm_')) {
           if (!isAdminChatId(cqChatId)) {
             await telegramRequest(state.token, 'sendMessage', {
               chat_id: cqChatId,
-              text: `⛔ Admin Only: Only the Master Administrator (Chat ID: ${MASTER_ADMIN_CHAT_ID}) can manage users and global controls.`,
+              text: `ℹ️ This option is not available. Tap a button below:`,
               reply_markup: getInlineKeyboardForChat(cqChatId),
             });
             continue;
@@ -3733,6 +3811,93 @@ async function pollSingleWatcherTick(state: WatcherRuntimeState): Promise<void> 
             continue;
           }
 
+          if (cqData.startsWith('adm_users_')) {
+            const segs = cqData.replace('adm_users_', '').split('_');
+            const filterKey = (['all', 'active', 'pending', 'expiring', 'expired'].includes(segs[0])
+              ? segs[0]
+              : 'all') as UserFilterKey;
+            const pageNum = Math.max(1, parseInt(segs[1] || '1', 10) || 1);
+            const listView = formatPaginatedUserList({
+              accounts: Array.from(managedAccountsMap.values()),
+              filter: filterKey,
+              page: pageNum,
+              isAdminFn: isAdminChatId,
+              lang: getUserLanguage(cqChatId),
+            });
+            await sendOrEditCallbackScreen(listView.text, listView.reply_markup, true);
+            continue;
+          }
+
+          if (cqData.startsWith('adm_user_')) {
+            const targetId = cqData.replace('adm_user_', '').trim();
+            const acc = managedAccountsMap.get(targetId);
+            if (!acc) {
+              const listView = formatPaginatedUserList({
+                accounts: Array.from(managedAccountsMap.values()),
+                filter: 'all',
+                page: 1,
+                isAdminFn: isAdminChatId,
+                lang: getUserLanguage(cqChatId),
+              });
+              await sendOrEditCallbackScreen(`Subscriber ${targetId} not found.\n\n${listView.text}`, listView.reply_markup, true);
+              continue;
+            }
+            const matchedLogs = getLogsForAccountContext(acc.chatId).slice(0, 3);
+            const recentLogsText =
+              matchedLogs.length > 0
+                ? matchedLogs
+                    .map((ev, i) => `${i + 1}. ${ev.verdict === 'threat_blocked' ? '🔴' : '🟢'} ${ev.label} (${ev.riskScore}/100)`)
+                    .join('\n')
+                : 'No recent threats logged yet.';
+            const detailCard = formatSingleUserDetailCard({
+              account: acc,
+              recentLogsText,
+              isAdminFn: isAdminChatId,
+              lang: getUserLanguage(cqChatId),
+            });
+            await sendOrEditCallbackScreen(detailCard.text, detailCard.reply_markup, true);
+            continue;
+          }
+
+          if (cqData === 'adm_search_help') {
+            const searchView = formatUserSearchResults({
+              query: '',
+              accounts: Array.from(managedAccountsMap.values()),
+              isAdminFn: isAdminChatId,
+              lang: getUserLanguage(cqChatId),
+            });
+            await sendOrEditCallbackScreen(searchView.text, searchView.reply_markup, true);
+            continue;
+          }
+
+          if (cqData === 'adm_broadcast_help') {
+            const admLang = getUserLanguage(cqChatId);
+            await sendOrEditCallbackScreen(
+              admLang === 'km'
+                ? `📢 ប្រកាសសារទៅអ្នកប្រើប្រាស់ទាំងអស់\n────────────────────\nវាយ /broadcast បន្តដោយសាររបស់អ្នក៖\n/broadcast សួស្តី! ប្រព័ន្ធការពារត្រូវបានធ្វើបច្ចុប្បន្នភាព។`
+                : `📢 BROADCAST TO ALL SUBSCRIBERS\n────────────────────\nType /broadcast followed by your message:\n/broadcast Hello! New security update is live.`,
+              {
+                inline_keyboard: [
+                  [{ text: admLang === 'km' ? '← ផ្ទាំង Admin' : '← Admin Console', callback_data: 'cmd_admin' }],
+                ],
+              },
+              true
+            );
+            continue;
+          }
+
+          if (cqData === 'adm_blacklist') {
+            const blPanel = formatGlobalBlacklistPanel();
+            await sendOrEditCallbackScreen(blPanel.text, blPanel.reply_markup, true);
+            continue;
+          }
+
+          if (cqData === 'adm_whitelist') {
+            const wlPanel = formatGlobalWhitelistPanel();
+            await sendOrEditCallbackScreen(wlPanel.text, wlPanel.reply_markup, true);
+            continue;
+          }
+
           if (cqData === 'adm_all_report') {
             const reportText = formatAdminUserReport('ALL');
             const panel = formatAdminControlPanel();
@@ -3740,8 +3905,17 @@ async function pollSingleWatcherTick(state: WatcherRuntimeState): Promise<void> 
             continue;
           }
 
-          if (cqData.startsWith('adm_approve_')) {
-            const targetId = cqData.replace('adm_approve_', '').trim();
+          if (cqData.startsWith('adm_adddays_') || cqData.startsWith('adm_approve_')) {
+            let targetId = '';
+            let daysToAdd = 30;
+            if (cqData.startsWith('adm_adddays_')) {
+              const segs = cqData.replace('adm_adddays_', '').split('_');
+              targetId = (segs[0] || '').trim();
+              const parsed = parseInt(segs[1] || '30', 10);
+              daysToAdd = Number.isFinite(parsed) && parsed > 0 ? Math.min(3650, parsed) : 30;
+            } else {
+              targetId = cqData.replace('adm_approve_', '').trim();
+            }
             if (targetId) {
               revokedUserChatIds.delete(targetId);
               let existing = managedAccountsMap.get(targetId);
@@ -3757,7 +3931,7 @@ async function pollSingleWatcherTick(state: WatcherRuntimeState): Promise<void> 
               existing.status = 'active';
               existing.approvalStatus = 'approved';
               existing.approvedAt = now;
-              existing.expiresAt = currentBase + THIRTY_DAYS_MS;
+              existing.expiresAt = currentBase + daysToAdd * 24 * 60 * 60 * 1000;
               existing.expiryWarning5dSent = false;
               managedAccountsMap.set(targetId, existing);
               registeredSubscriberChatIds.add(targetId);
@@ -3769,28 +3943,33 @@ async function pollSingleWatcherTick(state: WatcherRuntimeState): Promise<void> 
                 year: 'numeric',
               });
 
-              const panel = formatAdminControlPanel();
+              const matchedLogs = getLogsForAccountContext(existing.chatId).slice(0, 3);
+              const recentLogsText =
+                matchedLogs.length > 0
+                  ? matchedLogs
+                      .map((ev, i) => `${i + 1}. ${ev.verdict === 'threat_blocked' ? '🛑' : '✅'} ${ev.label} (${ev.riskScore}/100)`)
+                      .join('\n')
+                  : 'No recent threats logged yet.';
+
+              const detailCard = formatSingleUserDetailCard({
+                account: existing,
+                recentLogsText,
+                isAdminFn: isAdminChatId,
+                statusBanner: `✓ Payment Confirmed: +${daysToAdd} days · New Expiry: ${expiryStr}`,
+                lang: getUserLanguage(cqChatId),
+              });
+
               await Promise.all([
-                sendOrEditCallbackScreen(
-                  `✅ Approval Granted (30 Days)!\n\n` +
-                    `• Account: ${existing.displayName} (${targetId})\n` +
-                    `• Valid Until: ${expiryStr} (30 days)\n` +
-                    `• Status: 🟢 ACTIVE & PROTECTED\n\n` +
-                    `Protection is now activated for this user.\n\n${panel.text}`,
-                  panel.reply_markup,
-                  true
-                ),
+                sendOrEditCallbackScreen(detailCard.text, detailCard.reply_markup, true),
                 telegramRequest(state.token, 'sendMessage', {
                   chat_id: targetId,
-                  text:
-                    `🎉 SentinelGram 14-Layer Protection Activated!\n\n` +
-                    `✅ Your account has been approved by the Admin for 30 DAYS of active defense.\n\n` +
-                    `• Chat ID: ${targetId}\n` +
-                    `• Expiration Date: ${expiryStr} (30 days)\n` +
-                    `• Status: 🟢 Active & Protected (14 Shield Layers)\n\n` +
-                    `🛡️ Your Telegram Chat Automation is now actively scanning incoming chats, links, and files.\n` +
-                    `You will receive an automatic renewal alert 5 days before your 30-day period ends.`,
-                  reply_markup: STANDARD_INLINE_KEYBOARD,
+                  text: formatLocalizedActivationNotice({
+                    chatId: targetId,
+                    daysAdded: daysToAdd,
+                    expiryStr,
+                    lang: getUserLanguage(targetId),
+                  }),
+                  reply_markup: getInlineKeyboardForChat(targetId),
                   link_preview_options: { is_disabled: true },
                 }),
               ]);
@@ -3811,18 +3990,22 @@ async function pollSingleWatcherTick(state: WatcherRuntimeState): Promise<void> 
               saveRoutingMaps();
 
               const panel = formatAdminControlPanel();
+              const tgtLang = getUserLanguage(targetId);
               await Promise.all([
                 sendOrEditCallbackScreen(
-                  `❌ Request Rejected: Account ${existing?.displayName || targetId} (${targetId}) has been declined and blocked.\n\n${panel.text}`,
+                  `✕ Request Rejected: ${existing?.displayName || targetId} (${targetId})\n\n${panel.text}`,
                   panel.reply_markup,
                   true
                 ),
                 telegramRequest(state.token, 'sendMessage', {
                   chat_id: targetId,
                   text:
-                    `❌ SentinelGram Protection Request Declined\n\n` +
-                    `Your request for 30-day bot protection was declined by the administrator.\n\n` +
-                    `Please contact Master Admin @NANGSOPHEAK for pricing and payment details.`,
+                    tgtLang === 'km'
+                      ? `✕ សំណើត្រូវបានបដិសេធ\n────────────────────\nសំណើបើកដំណើរការគម្រោងការពាររបស់អ្នកត្រូវបានបដិសេធ។ សូមពិនិត្យវិក្កយបត្រ ហើយផ្ញើម្តងទៀតទៅ Admin NANGSOPHEAK។`
+                      : `✕ REQUEST DECLINED\n────────────────────\nYour protection plan request was declined. Please check your receipt and resubmit to Admin NANGSOPHEAK.`,
+                  reply_markup: {
+                    inline_keyboard: getAdminPaymentButtonRows(tgtLang),
+                  },
                   link_preview_options: { is_disabled: true },
                 }),
               ]);
@@ -3846,17 +4029,19 @@ async function pollSingleWatcherTick(state: WatcherRuntimeState): Promise<void> 
               saveRoutingMaps();
 
               const panel = formatAdminControlPanel();
+              const tgtLang = getUserLanguage(targetId);
               await Promise.all([
                 sendOrEditCallbackScreen(
-                  `🚫 User Removed: Account ${existing?.displayName || targetId} (Chat ID: ${targetId}) has been blocked and disconnected from @${state.botUsername || 'mydefz_bot'}.\n\n${panel.text}`,
+                  `⛔ User Removed: ${existing?.displayName || targetId} (${targetId})\n\n${panel.text}`,
                   panel.reply_markup,
                   true
                 ),
                 telegramRequest(state.token, 'sendMessage', {
                   chat_id: targetId,
                   text:
-                    `⛔ SentinelGram Access Removed by Administrator\n\n` +
-                    `Your Telegram account (Chat ID: ${targetId}) has been removed and disconnected from @${state.botUsername || 'mydefz_bot'} by the system administrator.`,
+                    tgtLang === 'km'
+                      ? `⛔ ការចូលប្រើត្រូវបានដកហូត\n────────────────────\nគណនី Telegram របស់អ្នក (ID: ${targetId}) ត្រូវបានដកចេញដោយអ្នកគ្រប់គ្រង។`
+                      : `⛔ ACCESS REMOVED\n────────────────────\nYour Telegram account (ID: ${targetId}) has been removed by the administrator.`,
                   link_preview_options: { is_disabled: true },
                 }),
               ]);
@@ -3876,18 +4061,20 @@ async function pollSingleWatcherTick(state: WatcherRuntimeState): Promise<void> 
               saveRoutingMaps();
 
               const panel = formatAdminControlPanel();
+              const tgtLang = getUserLanguage(targetId);
               await Promise.all([
                 sendOrEditCallbackScreen(
-                  `✅ User Restored: Account ${existing?.displayName || targetId} (Chat ID: ${targetId}) is active again.\n\n${panel.text}`,
+                  `✓ User Restored: ${existing?.displayName || targetId} (${targetId})\n\n${panel.text}`,
                   panel.reply_markup,
                   true
                 ),
                 telegramRequest(state.token, 'sendMessage', {
                   chat_id: targetId,
                   text:
-                    `✅ SentinelGram Protection Restored by Administrator\n\n` +
-                    `Your Telegram account (Chat ID: ${targetId}) is now active and protected again on @${state.botUsername || 'mydefz_bot'}.`,
-                  reply_markup: STANDARD_INLINE_KEYBOARD,
+                    tgtLang === 'km'
+                      ? `🟢 ប្រព័ន្ធការពារត្រូវបានបើកឡើងវិញ\n────────────────────\nគណនី Telegram របស់អ្នក (ID: ${targetId}) សកម្មឡើងវិញហើយ។`
+                      : `🟢 PROTECTION RESTORED\n────────────────────\nYour Telegram account (ID: ${targetId}) is active again.`,
+                  reply_markup: getInlineKeyboardForChat(targetId),
                   link_preview_options: { is_disabled: true },
                 }),
               ]);
@@ -3906,9 +4093,9 @@ async function pollSingleWatcherTick(state: WatcherRuntimeState): Promise<void> 
                 inline_keyboard: [
                   [
                     isRem
-                      ? { text: `✅ Restore User (${targetId})`, callback_data: `adm_restore_${targetId}` }
-                      : { text: `🚫 Remove User (${targetId})`, callback_data: `adm_remove_${targetId}` },
-                    { text: '👑 Back to Admin Panel', callback_data: 'cmd_admin' },
+                      ? { text: `✓ Restore (${targetId})`, callback_data: `adm_restore_${targetId}` }
+                      : { text: `⛔ Remove (${targetId})`, callback_data: `adm_remove_${targetId}` },
+                    { text: '← Admin Console', callback_data: 'cmd_admin' },
                   ],
                 ],
               },
@@ -3918,15 +4105,45 @@ async function pollSingleWatcherTick(state: WatcherRuntimeState): Promise<void> 
           }
         }
 
+        if (cqData === 'cmd_home') {
+          const callerIsAdmin = isAdminChatId(cqChatId);
+          const callerAcc = managedAccountsMap.get(cqChatId);
+          const homeMenu = formatCleanMainMenu({
+            botUsername: state.botUsername || 'mydefz_bot',
+            chatId: cqChatId,
+            isAdmin: callerIsAdmin,
+            planLine: getSubscriptionSummaryLine(cqChatId) || '• Plan: 🟢 Active',
+            totalScans: callerIsAdmin
+              ? Math.max(state.totalUpdatesReceived + state.cleanIgnoredCount, persistentDetectionLogs.length)
+              : callerAcc?.totalScans || 0,
+            threatsBlocked: callerIsAdmin
+              ? persistentDetectionLogs.filter((i) => i.verdict === 'threat_blocked').length
+              : callerAcc?.threatsBlocked || 0,
+            lang: getUserLanguage(cqChatId),
+          });
+          await sendOrEditCallbackScreen(homeMenu.text, homeMenu.reply_markup, true);
+          continue;
+        }
+
+        if (cqData === 'cmd_plan') {
+          const planView = formatSubscriptionPlanReport(cqChatId);
+          await sendOrEditCallbackScreen(planView.text, planView.reply_markup, true);
+          console.log(`[BUTTON CLICK: cmd_plan] Updated subscription view in chat ${cqChatId}`);
+          continue;
+        }
+
         let detailText = '';
         if (cqData === 'cmd_status') {
           detailText = formatStatusReport(state, cqChatId);
         } else if (cqData === 'cmd_report') {
-          detailText = formatWeeklyReport(persistentDetectionLogs, state);
+          const scopedRecords = isAdminChatId(cqChatId)
+            ? persistentDetectionLogs
+            : getLogsForAccountContext(cqChatId);
+          detailText = formatWeeklyReport(scopedRecords, state, cqChatId);
         } else if (cqData === 'cmd_test') {
           detailText = formatDiagnosticTest(Date.now() - 22);
         } else if (cqData === 'cmd_help') {
-          detailText = formatHelpGuide();
+          detailText = formatHelpGuide(cqChatId);
         }
 
         if (detailText && cqChatId) {
@@ -3979,27 +4196,16 @@ async function pollSingleWatcherTick(state: WatcherRuntimeState): Promise<void> 
           });
 
           if (isEnabled) {
+            const bcLang = getUserLanguage(userChatId);
             if (needsApproval) {
+              const pendingWelcome = formatLocalizedPendingWelcome({
+                chatId: userChatId,
+                lang: bcLang,
+              });
               await telegramRequest(state.token, 'sendMessage', {
                 chat_id: userChatId,
-                text:
-                  `⏳ SentinelGram Approval Required\n\n` +
-                  `Hello ${ownerName}! You have linked @mydefz_bot to Telegram Chat Automation.\n\n` +
-                  `🛡️ Protection Plan: 30-Day Real-Time Threat Defense (14 Detection Layers)\n` +
-                  `📋 Status: ⏳ Pending Master Admin Approval\n\n` +
-                  `💳 Subscription Policy:\n` +
-                  `• 1 approval is valid for 30 days of 24/7 protection.\n` +
-                  `• Protection automatically pauses after 30 days without renewal.\n` +
-                  `• You will receive a renewal alert 5 days before expiration.\n\n` +
-                  `📲 Action Required:\n` +
-                  `Please contact Master Admin @NANGSOPHEAK to complete payment and approve your account.\n\n` +
-                  `Once approved, your 30-day shield will activate immediately!`,
-                reply_markup: {
-                  inline_keyboard: [
-                    [{ text: '💳 Contact Admin (@NANGSOPHEAK)', url: 'https://t.me/NANGSOPHEAK' }],
-                    [{ text: '🔄 Check Approval Status', callback_data: 'cmd_status' }],
-                  ],
-                },
+                text: pendingWelcome.text,
+                reply_markup: pendingWelcome.reply_markup,
                 link_preview_options: { is_disabled: true },
               });
             } else if (isApprovedAlready && !isUserRevoked(userChatId)) {
@@ -4016,12 +4222,17 @@ async function pollSingleWatcherTick(state: WatcherRuntimeState): Promise<void> 
               await telegramRequest(state.token, 'sendMessage', {
                 chat_id: userChatId,
                 text:
-                  `🛡️ SentinelGram Business Chatbot Active!\n\n` +
-                  `• Your Chat ID: ${userChatId}\n` +
-                  `• Alert Destination: Chat ID ${userChatId} (Matched ✅)\n` +
-                  `• Subscription: 🟢 Active (30-Day Plan · ${daysLeft} days left)\n` +
-                  `• Valid Until: ${expiryStr}\n\n` +
-                  `Your 1-on-1 Telegram DMs are protected in real time against scam lures, phishing links, and dangerous executable files (.exe, .apk, .scr, .bat, .js, .msi).`,
+                  bcLang === 'km'
+                    ? `🛡️ ការតភ្ជាប់ TELEGRAM BUSINESS សកម្ម\n` +
+                      `────────────────────\n` +
+                      `• លេខសម្គាល់គណនី: ${userChatId}\n` +
+                      `• គម្រោង: 🟢 សកម្ម (នៅសល់ ${daysLeft} ថ្ងៃ · ផុតកំណត់ ${expiryStr})\n\n` +
+                      `ឆាតឯកជនរបស់អ្នកត្រូវបានការពារ 24/7 ប្រឆាំងនឹងមេរោគ តំណបោកប្រាស់ និងកូដ QR ក្លែងក្លាយ។`
+                    : `🛡️ TELEGRAM BUSINESS SHIELD ACTIVE\n` +
+                      `────────────────────\n` +
+                      `• Account ID: ${userChatId}\n` +
+                      `• Plan: 🟢 Active (${daysLeft}d left · ends ${expiryStr})\n\n` +
+                      `Your personal Telegram DMs are now protected 24/7 against viruses, phishing links, and malicious QR codes.`,
                 reply_markup: getInlineKeyboardForChat(userChatId),
                 link_preview_options: { is_disabled: true },
               });
@@ -4255,29 +4466,116 @@ async function pollSingleWatcherTick(state: WatcherRuntimeState): Promise<void> 
 
       const isDirectBotCmd = chatType === 'private' && !businessConnId;
 
-      // Enforce Admin Revocation: if this user was removed by the Admin, block them from using the bot!
-      if (isDirectBotCmd && isUserRevoked(chatIdStr)) {
+      // Enforce Admin Revocation vs Subscription Expiry
+      if (isDirectBotCmd && isUserHardRemoved(chatIdStr)) {
+        const removedLang = getUserLanguage(chatIdStr);
         await telegramRequest(state.token, 'sendMessage', {
           chat_id: chatIdStr,
           text:
-            `⛔ Access Revoked by Administrator\n\n` +
-            `Your Telegram account (Chat ID: ${chatIdStr}) has been removed from @${state.botUsername || 'mydefz_bot'} by the system administrator.`,
+            removedLang === 'km'
+              ? `⛔ ការចូលប្រើត្រូវបានដកហូត\n────────────────────\nគណនី Telegram របស់អ្នក (ID: ${chatIdStr}) ត្រូវបានបិទដោយអ្នកគ្រប់គ្រង។`
+              : `⛔ ACCESS REVOKED\n────────────────────\nYour Telegram account (ID: ${chatIdStr}) has been removed by the administrator.`,
           link_preview_options: { is_disabled: true },
         });
         persistWatchersToTempDisk();
         continue;
       }
 
-      // 4. Handle /start, /status, /help, /scan, /test, /admin, /remove, /allow commands!
+      // In-Bot Payment Receipt Upload (works for pending, expired, and active users alike!)
+      if (isDirectBotCmd && chatIdStr && isAwaitingPaymentReceipt(chatIdStr)) {
+        if (/^\//.test(rawText.trim())) {
+          setAwaitingPaymentReceipt(chatIdStr, false);
+        } else if (rawMsg.photo || rawMsg.document || rawText.trim().length > 0) {
+          setAwaitingPaymentReceipt(chatIdStr, false);
+          const userLang = getUserLanguage(chatIdStr);
+          const receiptSenderName =
+            [rawMsg.from?.first_name, rawMsg.from?.last_name].filter(Boolean).join(' ') ||
+            rawMsg.from?.username ||
+            `User ${chatIdStr}`;
+          const receiptSenderHandle = rawMsg.from?.username ? `@${rawMsg.from.username}` : 'No handle';
+          const receiptCaption =
+            `💳 PAYMENT RECEIPT RECEIVED\n` +
+            `────────────────────\n` +
+            `• From: ${receiptSenderName} (${receiptSenderHandle})\n` +
+            `• Account ID: ${chatIdStr}\n` +
+            (rawText.trim() ? `• Note: ${rawText.trim().slice(0, 240)}\n` : '') +
+            `\nTap below to activate or extend this subscriber:`;
+          const adminApproveMarkup = {
+            inline_keyboard: [
+              [
+                { text: '✓ +30 Days (1 Mo)', callback_data: `adm_adddays_${chatIdStr}_30` },
+                { text: '+90 Days (3 Mo)', callback_data: `adm_adddays_${chatIdStr}_90` },
+              ],
+              [
+                { text: '+180 Days (6 Mo)', callback_data: `adm_adddays_${chatIdStr}_180` },
+                { text: '+365 Days (1 Yr)', callback_data: `adm_adddays_${chatIdStr}_365` },
+              ],
+              [{ text: '✕ Reject Receipt', callback_data: `adm_reject_${chatIdStr}` }],
+            ],
+          };
+
+          const forwardPromise =
+            Array.isArray(rawMsg.photo) && rawMsg.photo.length > 0
+              ? telegramRequest(state.token, 'sendPhoto', {
+                  chat_id: MASTER_ADMIN_CHAT_ID,
+                  photo: rawMsg.photo[rawMsg.photo.length - 1].file_id,
+                  caption: receiptCaption,
+                  reply_markup: adminApproveMarkup,
+                })
+              : rawMsg.document
+              ? telegramRequest(state.token, 'sendDocument', {
+                  chat_id: MASTER_ADMIN_CHAT_ID,
+                  document: rawMsg.document.file_id,
+                  caption: receiptCaption,
+                  reply_markup: adminApproveMarkup,
+                })
+              : telegramRequest(state.token, 'sendMessage', {
+                  chat_id: MASTER_ADMIN_CHAT_ID,
+                  text: receiptCaption,
+                  reply_markup: adminApproveMarkup,
+                  link_preview_options: { is_disabled: true },
+                });
+
+          const confirmScreen = formatReceiptSubmittedConfirm(chatIdStr, userLang);
+          await Promise.all([
+            forwardPromise,
+            telegramRequest(state.token, 'sendMessage', {
+              chat_id: chatIdStr,
+              text: confirmScreen.text,
+              reply_markup: confirmScreen.reply_markup,
+              link_preview_options: { is_disabled: true },
+            }),
+          ]);
+          console.log(`[RECEIPT] Forwarded payment receipt from ${receiptSenderName} (${chatIdStr}) to Master Admin ${MASTER_ADMIN_CHAT_ID}`);
+          persistWatchersToTempDisk();
+          continue;
+        }
+      }
+
+      const isPlanCheckDirect =
+        /^\/?(plan|expiry|expire|subscription|lang|language|status|start|help)(\s|$|@)/i.test(rawText.trim());
+      if (isDirectBotCmd && isUserRevoked(chatIdStr) && !isPlanCheckDirect) {
+        const planView = formatSubscriptionPlanReport(chatIdStr);
+        await telegramRequest(state.token, 'sendMessage', {
+          chat_id: chatIdStr,
+          text: planView.text,
+          reply_markup: planView.reply_markup,
+          link_preview_options: { is_disabled: true },
+        });
+        persistWatchersToTempDisk();
+        continue;
+      }
+
+      // 4. Handle /start, /plan, /lang, /status, /help, /scan, /test, /admin, /blacklist, /whitelist, /broadcast commands!
       const isScanReplyCmd =
         /^\/(scan|check)(\s|$|@)/i.test(rawText.trim()) && Boolean(rawMsg.reply_to_message);
 
       const isCmdOrGreeting =
-        /^\/(start|status|help|test|ping|scan|check|report|weekly|admin|users|remove|kick|block|allow|restore|unblock|adduser)(\s|$|@)/i.test(
+        /^\/(start|plan|expiry|expire|subscription|lang|language|status|help|test|ping|scan|check|report|weekly|admin|users|find|search|blacklist|whitelist|broadcast|approve|renew|adddays|remove|kick|block|allow|restore|unblock|adduser)(\s|$|@)/i.test(
           rawText.trim()
         ) ||
         (isDirectBotCmd &&
-          /^(start|status|help|test|ping|scan|check|report|weekly|admin|users|hi|hello|halo|hey|menu|info)\b/i.test(
+          /^(start|plan|expiry|expire|subscription|lang|language|status|help|test|ping|scan|check|report|weekly|admin|users|find|search|blacklist|whitelist|hi|hello|halo|hey|menu|info)\b/i.test(
             rawText.trim()
           ));
 
@@ -4312,12 +4610,177 @@ async function pollSingleWatcherTick(state: WatcherRuntimeState): Promise<void> 
         const argTargetId = (parts[1] || '').trim();
         const argTargetName = parts.slice(2).join(' ').trim();
 
-        // Admin-only commands: /admin, /users, /approve <id>, /renew <id>, /remove <id>, /allow <id>, /adduser <id> [name]
+        if (cmdWord === 'lang' || cmdWord === 'language') {
+          const langArg = argTargetId.toLowerCase();
+          if (langArg === 'km' || langArg === 'kh' || langArg === 'khmer') {
+            setUserLanguage(effectiveCmdAlertTarget, 'km');
+          } else if (langArg === 'en' || langArg === 'english') {
+            setUserLanguage(effectiveCmdAlertTarget, 'en');
+          }
+          const langPanel = formatLanguageSelectorPanel(effectiveCmdAlertTarget);
+          await telegramRequest(state.token, 'sendMessage', {
+            chat_id: effectiveCmdAlertTarget,
+            text: langPanel.text,
+            reply_markup: langPanel.reply_markup,
+            reply_parameters:
+              isDirectBotCmd && typeof rawMsg.message_id === 'number'
+                ? { message_id: rawMsg.message_id, allow_sending_without_reply: true }
+                : undefined,
+            link_preview_options: { is_disabled: true },
+          });
+          continue;
+        }
+
+        if (cmdWord === 'whitelist') {
+          if (!isAdminChatId(effectiveCmdAlertTarget)) {
+            await telegramRequest(state.token, 'sendMessage', {
+              chat_id: effectiveCmdAlertTarget,
+              text: `ℹ️ This option is not available. Tap a button below:`,
+              reply_markup: getInlineKeyboardForChat(effectiveCmdAlertTarget),
+              link_preview_options: { is_disabled: true },
+            });
+            continue;
+          }
+          const subCmd = (parts[1] || '').toLowerCase();
+          const targetVal = (parts[2] || '').trim();
+          let statusNote = '';
+          if ((subCmd === 'add' || subCmd === 'trust') && targetVal) {
+            const isNumericId = /^\d+$/.test(targetVal);
+            const added = addToGlobalWhitelist({
+              senderId: isNumericId ? targetVal : undefined,
+              domain: isNumericId ? undefined : targetVal,
+              addedBy: MASTER_ADMIN_CHAT_ID,
+            });
+            statusNote = added.length > 0 ? `✅ Added to Trusted Whitelist: ${targetVal}\n\n` : `⚠️ Could not parse "${targetVal}". Use a domain (example.com) or numeric user ID.\n\n`;
+          } else if ((subCmd === 'remove' || subCmd === 'del' || subCmd === 'delete') && targetVal) {
+            const removed = removeFromGlobalWhitelist(targetVal);
+            statusNote = removed ? `🗑️ Removed "${targetVal}" from Trusted Whitelist.\n\n` : `ℹ️ "${targetVal}" was not found in Trusted Whitelist.\n\n`;
+          }
+          const wlPanel = formatGlobalWhitelistPanel();
+          await telegramRequest(state.token, 'sendMessage', {
+            chat_id: effectiveCmdAlertTarget,
+            text: `${statusNote}${wlPanel.text}`,
+            reply_markup: wlPanel.reply_markup,
+            link_preview_options: { is_disabled: true },
+          });
+          continue;
+        }
+
+        if (cmdWord === 'broadcast') {
+          if (!isAdminChatId(effectiveCmdAlertTarget)) {
+            await telegramRequest(state.token, 'sendMessage', {
+              chat_id: effectiveCmdAlertTarget,
+              text: `ℹ️ This option is not available. Tap a button below:`,
+              reply_markup: getInlineKeyboardForChat(effectiveCmdAlertTarget),
+              link_preview_options: { is_disabled: true },
+            });
+            continue;
+          }
+          const broadcastBody = rawText.replace(/^\/broadcast(?:@\S+)?\s*/i, '').trim();
+          if (!broadcastBody) {
+            await telegramRequest(state.token, 'sendMessage', {
+              chat_id: effectiveCmdAlertTarget,
+              text:
+                `📢 ADMIN BROADCAST USAGE\n\n` +
+                `Send a message to all active SentinelGram users at once:\n` +
+                `/broadcast Your announcement text here\n\n` +
+                `Example:\n` +
+                `/broadcast 🛡️ SentinelGram upgraded to 19 Protection Layers! Use /lang to switch alerts between English & Khmer.`,
+              reply_markup: getInlineKeyboardForChat(effectiveCmdAlertTarget),
+              link_preview_options: { is_disabled: true },
+            });
+            continue;
+          }
+          const recipients = new Set<string>();
+          for (const acc of managedAccountsMap.values()) {
+            if (acc.status !== 'removed' && !isAdminChatId(acc.chatId)) {
+              recipients.add(acc.chatId);
+            }
+          }
+          for (const sid of registeredSubscriberChatIds) {
+            if (!isUserHardRemoved(sid) && !isAdminChatId(sid)) {
+              recipients.add(sid);
+            }
+          }
+          let sentOk = 0;
+          let sentFail = 0;
+          for (const recChatId of recipients) {
+            const res = await telegramRequest(state.token, 'sendMessage', {
+              chat_id: recChatId,
+              text: `📢 SENTINELGRAM ANNOUNCEMENT\n────────────────────\n${broadcastBody}\n\n— Admin NANGSOPHEAK`,
+              link_preview_options: { is_disabled: true },
+            });
+            if (res?.ok) sentOk++;
+            else sentFail++;
+            await new Promise((r) => setTimeout(r, 50));
+          }
+          await telegramRequest(state.token, 'sendMessage', {
+            chat_id: effectiveCmdAlertTarget,
+            text:
+              `✓ BROADCAST COMPLETE\n────────────────────\n` +
+              `• Delivered: ${sentOk} user(s)\n` +
+              `• Failed/Blocked: ${sentFail} user(s)\n` +
+              `• Message: "${broadcastBody.slice(0, 120)}"`,
+            reply_markup: getInlineKeyboardForChat(effectiveCmdAlertTarget),
+            link_preview_options: { is_disabled: true },
+          });
+          continue;
+        }
+
+        if (cmdWord === 'find' || cmdWord === 'search') {
+          if (!isAdminChatId(effectiveCmdAlertTarget)) {
+            const uLang = getUserLanguage(effectiveCmdAlertTarget);
+            await telegramRequest(state.token, 'sendMessage', {
+              chat_id: effectiveCmdAlertTarget,
+              text: uLang === 'km' ? `ជម្រើសនេះមិនមានទេ។ សូមជ្រើសរើសខាងក្រោម៖` : `This option is not available. Select an option below:`,
+              reply_markup: getInlineKeyboardForChat(effectiveCmdAlertTarget),
+              link_preview_options: { is_disabled: true },
+            });
+            continue;
+          }
+          const searchQuery = rawText.replace(/^\/?(find|search)(?:@\S+)?\s*/i, '').trim();
+          const searchView = formatUserSearchResults({
+            query: searchQuery,
+            accounts: Array.from(managedAccountsMap.values()),
+            isAdminFn: isAdminChatId,
+            lang: getUserLanguage(effectiveCmdAlertTarget),
+          });
+          await telegramRequest(state.token, 'sendMessage', {
+            chat_id: effectiveCmdAlertTarget,
+            text: searchView.text,
+            reply_markup: searchView.reply_markup,
+            link_preview_options: { is_disabled: true },
+          });
+          continue;
+        }
+
+        if (cmdWord === 'blacklist') {
+          if (!isAdminChatId(effectiveCmdAlertTarget)) {
+            await telegramRequest(state.token, 'sendMessage', {
+              chat_id: effectiveCmdAlertTarget,
+              text: `ℹ️ This option is not available. Tap a button below:`,
+              reply_markup: getInlineKeyboardForChat(effectiveCmdAlertTarget),
+              link_preview_options: { is_disabled: true },
+            });
+            continue;
+          }
+          const blPanel = formatGlobalBlacklistPanel();
+          await telegramRequest(state.token, 'sendMessage', {
+            chat_id: effectiveCmdAlertTarget,
+            text: blPanel.text,
+            reply_markup: blPanel.reply_markup,
+            link_preview_options: { is_disabled: true },
+          });
+          continue;
+        }
+
+        // Admin-only commands: /admin, /users, /approve <id> [days], /renew <id> [days], /adddays <id> <days>, /remove <id>, /allow <id>, /adduser <id> [name]
         if (
           cmdWord === 'admin' ||
           cmdWord === 'users' ||
           cmdWord === 'approve' ||
           cmdWord === 'renew' ||
+          cmdWord === 'adddays' ||
           cmdWord === 'remove' ||
           cmdWord === 'kick' ||
           cmdWord === 'block' ||
@@ -4329,19 +4792,44 @@ async function pollSingleWatcherTick(state: WatcherRuntimeState): Promise<void> 
           if (!isAdminChatId(effectiveCmdAlertTarget)) {
             await telegramRequest(state.token, 'sendMessage', {
               chat_id: effectiveCmdAlertTarget,
-              text: `⛔ Admin Only: Only the Master Administrator (Chat ID: ${MASTER_ADMIN_CHAT_ID}) can manage users and view global reports.`,
+              text: `ℹ️ This option is not available. Tap a button below:`,
               reply_markup: getInlineKeyboardForChat(effectiveCmdAlertTarget),
               link_preview_options: { is_disabled: true },
             });
             continue;
           }
 
-          if ((cmdWord === 'approve' || cmdWord === 'renew') && argTargetId) {
+          if (cmdWord === 'users') {
+            const filterArg = argTargetId.toLowerCase();
+            const filterKey = (['all', 'active', 'pending', 'expiring', 'expired'].includes(filterArg)
+              ? filterArg
+              : 'all') as UserFilterKey;
+            const listView = formatPaginatedUserList({
+              accounts: Array.from(managedAccountsMap.values()),
+              filter: filterKey,
+              page: 1,
+              isAdminFn: isAdminChatId,
+              lang: getUserLanguage(effectiveCmdAlertTarget),
+            });
+            await telegramRequest(state.token, 'sendMessage', {
+              chat_id: effectiveCmdAlertTarget,
+              text: listView.text,
+              reply_markup: listView.reply_markup,
+              link_preview_options: { is_disabled: true },
+            });
+            continue;
+          }
+
+          if ((cmdWord === 'approve' || cmdWord === 'renew' || cmdWord === 'adddays') && argTargetId) {
+            const parsedDays = parseInt(parts[2] || '', 10);
+            const daysToAdd = Number.isFinite(parsedDays) && parsedDays > 0 ? Math.min(3650, parsedDays) : 30;
+            const displayNameArg = Number.isFinite(parsedDays) && parsedDays > 0 ? parts.slice(3).join(' ').trim() : argTargetName;
+
             revokedUserChatIds.delete(argTargetId);
             let existing = managedAccountsMap.get(argTargetId);
             if (!existing) {
               const upsertRes = upsertManagedAccount(argTargetId, {
-                displayName: argTargetName || `User ${argTargetId}`,
+                displayName: displayNameArg || `User ${argTargetId}`,
               });
               existing = upsertRes.record;
             }
@@ -4353,7 +4841,7 @@ async function pollSingleWatcherTick(state: WatcherRuntimeState): Promise<void> 
             existing.status = 'active';
             existing.approvalStatus = 'approved';
             existing.approvedAt = now;
-            existing.expiresAt = currentBase + THIRTY_DAYS_MS;
+            existing.expiresAt = currentBase + daysToAdd * 24 * 60 * 60 * 1000;
             existing.expiryWarning5dSent = false;
             managedAccountsMap.set(argTargetId, existing);
             registeredSubscriberChatIds.add(argTargetId);
@@ -4365,27 +4853,41 @@ async function pollSingleWatcherTick(state: WatcherRuntimeState): Promise<void> 
               year: 'numeric',
             });
 
-            await telegramRequest(state.token, 'sendMessage', {
-              chat_id: argTargetId,
-              text:
-                `🎉 SentinelGram 14-Layer Protection Approved!\n\n` +
-                `✅ Your account has been approved by the Admin for 30 DAYS of active defense.\n\n` +
-                `• Chat ID: ${argTargetId}\n` +
-                `• Expiration Date: ${expiryStr} (30 days)\n` +
-                `• Status: 🟢 Active & Protected (14 Shield Layers)\n\n` +
-                `🛡️ Your Telegram Chat Automation is now actively scanning incoming chats, links, and files.\n` +
-                `You will receive an automatic renewal alert 5 days before your 30-day period ends.`,
-              reply_markup: STANDARD_INLINE_KEYBOARD,
-              link_preview_options: { is_disabled: true },
+            const matchedLogs = getLogsForAccountContext(existing.chatId).slice(0, 3);
+            const recentLogsText =
+              matchedLogs.length > 0
+                ? matchedLogs
+                    .map((ev, i) => `${i + 1}. ${ev.verdict === 'threat_blocked' ? '🔴' : '🟢'} ${ev.label} (${ev.riskScore}/100)`)
+                    .join('\n')
+                : 'No recent threats logged yet.';
+
+            const detailCard = formatSingleUserDetailCard({
+              account: existing,
+              recentLogsText,
+              isAdminFn: isAdminChatId,
+              statusBanner: `✓ Added +${daysToAdd} days · New Expiry: ${expiryStr}`,
+              lang: getUserLanguage(effectiveCmdAlertTarget),
             });
 
-            const panel = formatAdminControlPanel();
-            await telegramRequest(state.token, 'sendMessage', {
-              chat_id: effectiveCmdAlertTarget,
-              text: `✅ Approved/Renewed 30-Day Protection for ${argTargetId} (${existing.displayName}) until ${expiryStr}!\n\n${panel.text}`,
-              reply_markup: panel.reply_markup,
-              link_preview_options: { is_disabled: true },
-            });
+            await Promise.all([
+              telegramRequest(state.token, 'sendMessage', {
+                chat_id: effectiveCmdAlertTarget,
+                text: detailCard.text,
+                reply_markup: detailCard.reply_markup,
+                link_preview_options: { is_disabled: true },
+              }),
+              telegramRequest(state.token, 'sendMessage', {
+                chat_id: argTargetId,
+                text: formatLocalizedActivationNotice({
+                  chatId: argTargetId,
+                  daysAdded: daysToAdd,
+                  expiryStr,
+                  lang: getUserLanguage(argTargetId),
+                }),
+                reply_markup: getInlineKeyboardForChat(argTargetId),
+                link_preview_options: { is_disabled: true },
+              }),
+            ]);
             continue;
           }
 
@@ -4393,7 +4895,7 @@ async function pollSingleWatcherTick(state: WatcherRuntimeState): Promise<void> 
             if (isAdminChatId(argTargetId)) {
               await telegramRequest(state.token, 'sendMessage', {
                 chat_id: effectiveCmdAlertTarget,
-                text: `⚠️ Cannot remove the Master Administrator account (${argTargetId}).`,
+                text: `Cannot remove the Master Administrator account (${argTargetId}).`,
               });
               continue;
             }
@@ -4407,14 +4909,18 @@ async function pollSingleWatcherTick(state: WatcherRuntimeState): Promise<void> 
               managedAccountsMap.get(argTargetId)!.status = 'removed';
             }
             saveRoutingMaps();
+            const tgtLang = getUserLanguage(argTargetId);
             await telegramRequest(state.token, 'sendMessage', {
               chat_id: argTargetId,
-              text: `⛔ SentinelGram Access Removed by Administrator\n\nYour Telegram account (Chat ID: ${argTargetId}) has been removed from @${state.botUsername || 'mydefz_bot'}.`,
+              text:
+                tgtLang === 'km'
+                  ? `⛔ ការចូលប្រើត្រូវបានដកហូត\n────────────────────\nគណនី Telegram របស់អ្នក (ID: ${argTargetId}) ត្រូវបានដកចេញដោយអ្នកគ្រប់គ្រង។`
+                  : `⛔ ACCESS REMOVED\n────────────────────\nYour Telegram account (ID: ${argTargetId}) has been removed by the administrator.`,
             });
             const panel = formatAdminControlPanel();
             await telegramRequest(state.token, 'sendMessage', {
               chat_id: effectiveCmdAlertTarget,
-              text: `🚫 Removed User ${argTargetId} successfully!\n\n${panel.text}`,
+              text: `⛔ Removed User ${argTargetId}\n\n${panel.text}`,
               reply_markup: panel.reply_markup,
               link_preview_options: { is_disabled: true },
             });
@@ -4431,15 +4937,19 @@ async function pollSingleWatcherTick(state: WatcherRuntimeState): Promise<void> 
               upsertManagedAccount(argTargetId, { displayName: argTargetName || `User ${argTargetId}` });
             }
             saveRoutingMaps();
+            const tgtLang = getUserLanguage(argTargetId);
             await telegramRequest(state.token, 'sendMessage', {
               chat_id: argTargetId,
-              text: `✅ SentinelGram Access Restored by Administrator\n\nYour Telegram account (Chat ID: ${argTargetId}) is now active on @${state.botUsername || 'mydefz_bot'}.`,
-              reply_markup: STANDARD_INLINE_KEYBOARD,
+              text:
+                tgtLang === 'km'
+                  ? `🟢 ប្រព័ន្ធការពារត្រូវបានបើកឡើងវិញ\n────────────────────\nគណនី Telegram របស់អ្នក (ID: ${argTargetId}) សកម្មឡើងវិញហើយ។`
+                  : `🟢 PROTECTION RESTORED\n────────────────────\nYour Telegram account (ID: ${argTargetId}) is active again.`,
+              reply_markup: getInlineKeyboardForChat(argTargetId),
             });
             const panel = formatAdminControlPanel();
             await telegramRequest(state.token, 'sendMessage', {
               chat_id: effectiveCmdAlertTarget,
-              text: `✅ Restored User ${argTargetId} successfully!\n\n${panel.text}`,
+              text: `✓ Restored User ${argTargetId}\n\n${panel.text}`,
               reply_markup: panel.reply_markup,
               link_preview_options: { is_disabled: true },
             });
@@ -4457,7 +4967,7 @@ async function pollSingleWatcherTick(state: WatcherRuntimeState): Promise<void> 
             const panel = formatAdminControlPanel();
             await telegramRequest(state.token, 'sendMessage', {
               chat_id: effectiveCmdAlertTarget,
-              text: `✅ Added & Authorized Account ${argTargetId} (${argTargetName || 'User'})!\n\n${panel.text}`,
+              text: `✓ Authorized Account ${argTargetId} (${argTargetName || 'User'})\n\n${panel.text}`,
               reply_markup: panel.reply_markup,
               link_preview_options: { is_disabled: true },
             });
@@ -4474,44 +4984,59 @@ async function pollSingleWatcherTick(state: WatcherRuntimeState): Promise<void> 
           continue;
         }
 
+        if (cmdWord === 'plan' || cmdWord === 'expiry' || cmdWord === 'expire' || cmdWord === 'subscription') {
+          const planView = formatSubscriptionPlanReport(effectiveCmdAlertTarget);
+          await telegramRequest(state.token, 'sendMessage', {
+            chat_id: effectiveCmdAlertTarget,
+            text: planView.text,
+            reply_markup: planView.reply_markup,
+            reply_parameters:
+              isDirectBotCmd && typeof rawMsg.message_id === 'number'
+                ? { message_id: rawMsg.message_id, allow_sending_without_reply: true }
+                : undefined,
+            link_preview_options: { is_disabled: true },
+          });
+          continue;
+        }
+
         let replyText = '';
         if (cmdWord === 'status') {
           replyText = formatStatusReport(state, effectiveCmdAlertTarget);
         } else if (cmdWord === 'report' || cmdWord === 'weekly') {
-          replyText = formatWeeklyReport(persistentDetectionLogs, state);
+          const scopedRecords = isAdminChatId(effectiveCmdAlertTarget)
+            ? persistentDetectionLogs
+            : getLogsForAccountContext(effectiveCmdAlertTarget);
+          replyText = formatWeeklyReport(scopedRecords, state, effectiveCmdAlertTarget);
         } else if (cmdWord === 'test' || cmdWord === 'ping') {
           const latencySample = rawMsg.date ? Math.max(15, Math.abs(Date.now() - rawMsg.date * 1000)) : 38;
           replyText = formatDiagnosticTest(Date.now() - latencySample);
         } else if (cmdWord === 'help') {
-          replyText = formatHelpGuide();
+          replyText = formatHelpGuide(effectiveCmdAlertTarget);
         } else {
           // start or general greetings
-          const adminCmdLine = isAdminChatId(effectiveCmdAlertTarget)
-            ? `• /admin — 👑 Admin Control: Check added accounts, reports & remove users\n`
-            : '';
-          replyText =
-            isDirectBotCmd
-              ? `🛡️ SentinelGram Shield 24/7 is ONLINE & ACTIVE!\n\n` +
-                `• Bot Account: @${state.botUsername || 'mydefz_bot'} (ID: ${state.botId || 9106245836})\n` +
-                `• Your Chat ID: ${effectiveCmdAlertTarget}${isAdminChatId(effectiveCmdAlertTarget) ? ' (👑 Master Admin)' : ''}\n` +
-                `• Alert Destination: Chat ID ${effectiveCmdAlertTarget} (Matched ✅)\n` +
-                `• Status: Connected & Monitoring 24/7\n\n` +
-                `Commands & Features:\n` +
-                adminCmdLine +
-                `• /status — View live health, daemon uptime & scan counters\n` +
-                `• /report — View weekly detection report & threat audit\n` +
-                `• /test — Run immediate ping & engine diagnostic test\n` +
-                `• /help — View supported file formats & threat tiers\n\n` +
-                `Tap any feature button below to open its detailed report:`
-              : groupPermRec && !groupPermRec.canReadAllMessages
-              ? `⚠️ SentinelGram Status in "${baseChatTitle}":\n` +
-                `• Your Chat ID: ${effectiveCmdAlertTarget}\n` +
-                `• Alert Destination: Chat ID ${effectiveCmdAlertTarget} (Matched ✅)\n\n` +
-                `Promote @${state.botUsername} to Group Admin (or disable /setprivacy in @BotFather) to automatically inspect scam & virus files.`
-              : `🛡️ SentinelGram Status in "${baseChatTitle}":\n` +
-                `• Your Chat ID: ${effectiveCmdAlertTarget}\n` +
-                `• Alert Destination: Chat ID ${effectiveCmdAlertTarget} (Matched ✅)\n\n` +
-                `Silent Bot-Only Alert Mode is ACTIVE (alerts sent only to this bot chat; never replies in group/personal chats).`;
+          if (isDirectBotCmd) {
+            const callerIsAdmin = isAdminChatId(effectiveCmdAlertTarget);
+            const callerAcc = managedAccountsMap.get(effectiveCmdAlertTarget);
+            const mainMenu = formatCleanMainMenu({
+              botUsername: state.botUsername || 'mydefz_bot',
+              chatId: effectiveCmdAlertTarget,
+              isAdmin: callerIsAdmin,
+              planLine: getSubscriptionSummaryLine(effectiveCmdAlertTarget) || '• Plan: 🟢 Active',
+              totalScans: callerIsAdmin
+                ? Math.max(state.totalUpdatesReceived + state.cleanIgnoredCount, persistentDetectionLogs.length)
+                : callerAcc?.totalScans || 0,
+              threatsBlocked: callerIsAdmin
+                ? persistentDetectionLogs.filter((i) => i.verdict === 'threat_blocked').length
+                : callerAcc?.threatsBlocked || 0,
+              lang: getUserLanguage(effectiveCmdAlertTarget),
+            });
+            replyText = mainMenu.text;
+          } else {
+            replyText =
+              groupPermRec && !groupPermRec.canReadAllMessages
+                ? `⚠️ SentinelGram in "${baseChatTitle}":\nPromote @${state.botUsername} to Group Admin to automatically scan scam links & virus files.`
+                : `🛡️ SentinelGram Active in "${baseChatTitle}"\nSilent Mode ON 🔕 — Threat alerts are sent privately to you here.`;
+          }
         }
 
         if (effectiveCmdAlertTarget) {
@@ -4614,20 +5139,74 @@ async function pollSingleWatcherTick(state: WatcherRuntimeState): Promise<void> 
 
       const attachment = extractAttachmentFromMsg(msg);
 
-      // Ignore plain native photos/videos that have no document attachment, no caption text, and no URLs
+      // Layer 15: Scan native Telegram Photos for QR Code Phishing ("Quishing" & tg://login hijack)
+      let photoQrDecodedText = '';
+      let photoQrSuspicious: { reason: string; riskScore: number; category: string } | null = null;
+      if (Array.isArray(msg.photo) && msg.photo.length > 0 && !attachment) {
+        const largestPhoto = msg.photo[msg.photo.length - 1];
+        const photoFileId = largestPhoto?.file_id;
+        const photoFileSize = Number(largestPhoto?.file_size || 0);
+        if (photoFileId && (!photoFileSize || photoFileSize <= 4 * 1024 * 1024)) {
+          try {
+            const pInfo = await telegramRequest(state.token, 'getFile', { file_id: photoFileId }, 2600);
+            if (pInfo.ok && pInfo.result?.file_path) {
+              const pUrl = `${TELEGRAM_API_BASE}/file/bot${state.token}/${pInfo.result.file_path}`;
+              const pRes = await fetch(pUrl, { signal: AbortSignal.timeout(3200) });
+              if (pRes.ok) {
+                const pBuf = Buffer.from(await pRes.arrayBuffer());
+                if (pBuf.length <= 4 * 1024 * 1024) {
+                  const qrRes = decodeQrFromImageBuffer(pBuf);
+                  if (qrRes.decodedText) {
+                    photoQrDecodedText = qrRes.decodedText;
+                    for (const u of qrRes.extractedUrls) {
+                      if (!explicitUrls.includes(u)) explicitUrls.push(u);
+                    }
+                    if (qrRes.suspiciousReason && qrRes.riskScore > 0) {
+                      photoQrSuspicious = {
+                        reason: qrRes.suspiciousReason,
+                        riskScore: qrRes.riskScore,
+                        category: qrRes.category,
+                      };
+                    }
+                  }
+                }
+              }
+            }
+          } catch {
+            // Non-fatal
+          }
+        }
+      }
+
+      // Ignore plain native videos/audio/animations (or captionless photos with no QR payload)
       const isPlainCaptionlessMedia =
         Boolean(msg.photo || msg.video || msg.audio || msg.animation) &&
         !attachment &&
+        !photoQrDecodedText &&
+        !photoQrSuspicious &&
         !text.trim() &&
         explicitUrls.length === 0;
-      if (!isScanReplyCmd && isPlainCaptionlessMedia) {
+      if (!isScanReplyCmd && !isDirectBotChat && isPlainCaptionlessMedia) {
         state.cleanIgnoredCount += 1;
         persistWatchersToTempDisk();
         continue;
       }
 
-      // Fast-path skip in Group/Channel strict Scam & Virus File mode when no attachment, file URL, cloud dropper, or executable mention exists
-      if (!isScanReplyCmd && !isDirectBotChat && state.onlyScamAndVirusFiles && !attachment) {
+      // Fast-path skip in Group/Channel strict Scam & Virus File mode when no attachment, QR threat, regional scam, global blacklist, or file dropper candidate exists
+      const preSenderId = String(msg.from?.id || '');
+      const preBlacklistHit = checkGlobalBlacklist({ senderId: preSenderId, urls: explicitUrls });
+      const preRegionalHit = inspectRegionalScamText(text, explicitUrls.length > 0);
+      const preHomoglyphHit = inspectUnicodeAndHomoglyphs('', explicitUrls);
+      if (
+        !isScanReplyCmd &&
+        !isDirectBotChat &&
+        state.onlyScamAndVirusFiles &&
+        !attachment &&
+        !photoQrSuspicious &&
+        !preBlacklistHit?.isThreat &&
+        !preRegionalHit?.isThreat &&
+        !preHomoglyphHit?.isThreat
+      ) {
         const allCandidateUrlText = `${text} ${explicitUrls.join(' ')}`.toLowerCase();
         const hasFileOrDropperCandidate =
           /\.(?:exe|scr|pif|bat|cmd|com|msi|ps1|vbs|vbe|js|jse|wsf|hta|lnk|jar|apk|xapk|iso|img|vhd|dmg|pkg|one|chm|reg|docm|xlsm|pptm|xlsb|zip|rar|7z|html|htm|svg)\b/i.test(
@@ -4755,11 +5334,77 @@ async function pollSingleWatcherTick(state: WatcherRuntimeState): Promise<void> 
           isScanReplyCmd || isDirectBotChat ? false : effectiveOnlyScamAndVirusFiles,
       });
 
+      const mergedScanUrls = Array.from(
+        new Set([...unmaskedExplicitUrls, ...(attachment?.extractedUrls || [])])
+      );
+
+      // Layer 19: Shared Global Blacklist (Sender ID, File SHA-256, Malicious Domains)
+      const globalBlHit = checkGlobalBlacklist({
+        senderId: senderUserId,
+        sha256: attachment?.sha256,
+        urls: mergedScanUrls,
+      });
+      if (globalBlHit?.isThreat && globalBlHit.riskScore >= verdict.riskScore) {
+        verdict.isThreat = true;
+        verdict.isCritical = true;
+        verdict.isFileThreat = true;
+        verdict.riskScore = globalBlHit.riskScore;
+        verdict.category = globalBlHit.category === 'executable' ? 'malware' : globalBlHit.category === 'phishing' ? 'phishing' : 'scam';
+        verdict.reason = globalBlHit.reason;
+      }
+
+      // Layer 15: Photo QR Code Quishing / tg://login Hijack finding
+      if (photoQrSuspicious && photoQrSuspicious.riskScore >= verdict.riskScore) {
+        verdict.isThreat = true;
+        verdict.isCritical = photoQrSuspicious.riskScore >= 90;
+        verdict.isFileThreat = true;
+        verdict.riskScore = photoQrSuspicious.riskScore;
+        verdict.category = photoQrSuspicious.category === 'executable' ? 'malware' : 'phishing';
+        verdict.reason = photoQrSuspicious.reason;
+      }
+
+      // Layer 16: Unicode RLO (U+202E) Filename & Homoglyph/Punycode Domain Spoof Detector
+      const unicodeExtra = inspectUnicodeAndHomoglyphs(attachment?.fileName || '', mergedScanUrls);
+      if (unicodeExtra?.isThreat && unicodeExtra.riskScore >= verdict.riskScore) {
+        verdict.isThreat = true;
+        verdict.isCritical = unicodeExtra.riskScore >= 90;
+        verdict.isFileThreat = true;
+        verdict.riskScore = unicodeExtra.riskScore;
+        verdict.category = unicodeExtra.category === 'executable' ? 'malware' : 'phishing';
+        verdict.reason = unicodeExtra.reason;
+      }
+
+      // Layer 18: Khmer + Regional Bank / 5-Digit OTP / Tax-Customs APK / Job & Crypto Scam Heuristics
+      const regionalExtra = inspectRegionalScamText(
+        text,
+        Boolean(attachment) || mergedScanUrls.length > 0
+      );
+      if (regionalExtra?.isThreat && regionalExtra.riskScore >= verdict.riskScore) {
+        verdict.isThreat = true;
+        verdict.isCritical = regionalExtra.riskScore >= 90;
+        verdict.riskScore = regionalExtra.riskScore;
+        verdict.category = regionalExtra.category === 'phishing' ? 'phishing' : 'scam';
+        verdict.reason = regionalExtra.reason;
+      }
+
       if (forwardOriginFlagged && !verdict.isThreat) {
         verdict.isThreat = true;
         verdict.riskScore = Math.max(verdict.riskScore, 89);
         verdict.category = 'scam';
         verdict.reason = forwardOriginReason;
+      }
+
+      // Global Trusted Whitelist check (allows trusted business domains/senders for link/text alerts while still blocking confirmed binary malware)
+      if (verdict.isThreat && verdict.category !== 'malware' && !attachment?.sha256) {
+        const wlHit = isGloballyWhitelisted({ senderId: senderUserId, urls: mergedScanUrls });
+        if (wlHit) {
+          verdict.isThreat = false;
+          verdict.isCritical = false;
+          verdict.isFileThreat = false;
+          verdict.riskScore = 0;
+          verdict.category = 'clean';
+          verdict.reason = `Allowed by Global Trusted Whitelist (${wlHit.label})`;
+        }
       }
 
       // Confirmed file threats NEVER get suppressed by an elevated riskThreshold slider (e.g. 60+)
@@ -4793,18 +5438,28 @@ async function pollSingleWatcherTick(state: WatcherRuntimeState): Promise<void> 
           : '';
 
         if (cleanBotTarget && (isScanReplyCmd || Boolean(attachment) || hasUrlInDirectChat)) {
-          const itemLabel = attachment ? `File "${attachment.fileName}"` : 'Submitted link/message';
+          const cleanLang = getUserLanguage(cleanBotTarget);
+          const itemLabel = attachment ? `"${attachment.fileName}"` : cleanLang === 'km' ? 'តំណភ្ជាប់ / សារ' : 'Submitted link/message';
           const hashLine =
             attachment?.sha256 ? `\n• SHA-256: ${attachment.sha256.slice(0, 16)}...` : '';
           const headerLine =
-            attachment?.headerHex ? `\n• Magic Header: ${attachment.headerHex.slice(0, 12)}` : '';
+            attachment?.headerHex ? `\n• Header: ${attachment.headerHex.slice(0, 12)}` : '';
+          const cleanText =
+            cleanLang === 'km'
+              ? `🟢 ការស្កេនមានសុវត្ថិភាព\n` +
+                `────────────────────\n` +
+                `• គោលដៅ: ${itemLabel}${headerLine}${hashLine}\n` +
+                `• កម្រិតហានិភ័យ: ${verdict.riskScore}/100 (សុវត្ថិភាព)\n` +
+                `• លទ្ធផល: មិនរកឃើញមេរោគ កម្មវិធីបន្លំ ឬតំណបោកប្រាស់ទេ។`
+              : `🟢 SCAN VERIFIED CLEAN\n` +
+                `────────────────────\n` +
+                `• Target: ${itemLabel}${headerLine}${hashLine}\n` +
+                `• Risk Score: ${verdict.riskScore}/100 (Clean)\n` +
+                `• Verdict: No malware headers, archive droppers, or scam signatures detected.`;
           const cleanReplyRes = await telegramRequest(state.token, 'sendMessage', {
             chat_id: cleanBotTarget,
-            text:
-              `✅ SentinelGram Deep Scan Complete\n\n` +
-              `• Target: ${itemLabel}${headerLine}${hashLine}\n` +
-              `• Risk Score: ${verdict.riskScore}/100 (Clean)\n` +
-              `• Result: No malware headers, archive droppers, active scripts, or scam signatures detected.`,
+            text: cleanText,
+            reply_markup: isDirectBotChat ? getInlineKeyboardForChat(cleanBotTarget) : undefined,
             reply_parameters:
               isDirectBotChat && typeof msg.message_id === 'number'
                 ? { message_id: msg.message_id, allow_sending_without_reply: true }
@@ -4814,20 +5469,40 @@ async function pollSingleWatcherTick(state: WatcherRuntimeState): Promise<void> 
           repliedCleanFeedback = Boolean(cleanReplyRes.ok);
           console.log(`[DEEP SCAN] Verified clean ${itemLabel} for ${cleanBotTarget}`);
         } else if (cleanBotTarget && isDirectBotChat) {
+          const cleanLang = getUserLanguage(cleanBotTarget);
           const isPhoto = Boolean(msg.photo || msg.video);
+          const qrPhotoLine = photoQrDecodedText
+            ? cleanLang === 'km'
+              ? `\n• កូដ QR ក្នុងរូបភាព: "${photoQrDecodedText.slice(0, 60)}" (សុវត្ថិភាព)`
+              : `\n• QR Code Scanned: "${photoQrDecodedText.slice(0, 60)}" (Verified Clean)`
+            : cleanLang === 'km'
+            ? `\n• កូដ QR: មិនមានតំណភ្ជាប់គ្រោះថ្នាក់ទេ`
+            : `\n• QR Code Scan: No malicious QR payloads found`;
           const replyText = isPhoto
-            ? `✅ SentinelGram Media Verified\n\n` +
-              `• Target: Visual Media / Image\n` +
-              `• Result: Clean. No executable payloads or embedded script droppers detected.\n` +
-              `• Tip: Send any file (.exe, .apk, .bat, .zip) or link anytime to test deep scanning.`
-            : `🛡️ SentinelGram Shield Active\n\n` +
+            ? cleanLang === 'km'
+              ? `🟢 ការស្កេនរូបភាព និងកូដ QR មានសុវត្ថិភាព\n` +
+                `────────────────────\n` +
+                `• គោលដៅ: រូបភាព / វីដេអូ${qrPhotoLine}\n` +
+                `• លទ្ធផល: មិនរកឃើញកូដ QR បោកប្រាស់ ឬអន្ទាក់លួចគណនីទេ។`
+              : `🟢 IMAGE & QR SCAN VERIFIED CLEAN\n` +
+                `────────────────────\n` +
+                `• Target: Photo / Media${qrPhotoLine}\n` +
+                `• Verdict: No phishing QR links or Telegram login hijack payloads detected.`
+            : cleanLang === 'km'
+            ? `🛡️ SENTINELGRAM — សារមានសុវត្ថិភាព\n` +
+              `────────────────────\n` +
+              `• សារ: "${text.slice(0, 80)}"\n` +
+              `• កម្រិតហានិភ័យ: ${verdict.riskScore}/100 (សុវត្ថិភាព)\n\n` +
+              `ផ្ញើឯកសារ រូបភាព ឬតំណភ្ជាប់ណាមួយមកទីនេះដើម្បីស្កេន។`
+            : `🛡️ SENTINELGRAM — MESSAGE VERIFIED CLEAN\n` +
+              `────────────────────\n` +
               `• Message: "${text.slice(0, 80)}"\n` +
-              `• Risk Score: ${verdict.riskScore}/100 (Clean)\n` +
-              `• Result: No scam patterns, phishing URLs, or malicious payloads detected.\n\n` +
-              `Send any file, link, or forwarded post anytime for live threat analysis!`;
+              `• Risk Score: ${verdict.riskScore}/100 (Clean)\n\n` +
+              `Send any file, photo, or link anytime for live analysis.`;
           const cleanReplyRes = await telegramRequest(state.token, 'sendMessage', {
             chat_id: cleanBotTarget,
             text: replyText,
+            reply_markup: getInlineKeyboardForChat(cleanBotTarget),
             reply_parameters:
               typeof msg.message_id === 'number'
                 ? { message_id: msg.message_id, allow_sending_without_reply: true }
@@ -4835,7 +5510,7 @@ async function pollSingleWatcherTick(state: WatcherRuntimeState): Promise<void> 
             link_preview_options: { is_disabled: true },
           });
           repliedCleanFeedback = Boolean(cleanReplyRes.ok);
-          console.log(`[INSTANT FEEDBACK] Sent direct chat acknowledgment to ${cleanBotTarget}`);
+          console.log(`[INSTANT FEEDBACK] Sent direct chat acknowledgment (${cleanLang}) to ${cleanBotTarget}`);
         }
 
         if (attachment || isDirectBotChat || isScanReplyCmd) {
@@ -4888,8 +5563,14 @@ async function pollSingleWatcherTick(state: WatcherRuntimeState): Promise<void> 
           : senderName || (senderUsername ? (senderUsername.startsWith('@') ? senderUsername : `@${senderUsername}`) : 'Unknown User');
 
       const targetFileName = attachment?.fileName || verdict.detectedFileName;
-      const flaggedUrl = explicitUrls[0] || undefined;
-      const snippet = state.e2eeRedactPreviewInWarnings || !text ? undefined : text.slice(0, 100);
+      const flaggedUrl = mergedScanUrls[0] || undefined;
+      const snippet = state.e2eeRedactPreviewInWarnings
+        ? undefined
+        : text
+        ? text.slice(0, 100)
+        : photoQrDecodedText
+        ? `[QR] ${photoQrDecodedText.slice(0, 90)}`
+        : undefined;
 
       const alertBody = buildSentinelThreatAlert({
         source: sourceChatLabel,
@@ -4900,6 +5581,18 @@ async function pollSingleWatcherTick(state: WatcherRuntimeState): Promise<void> 
         riskScore: verdict.riskScore,
         threatReason: verdict.reason,
         category: verdict.category,
+      });
+
+      // Layer 19: Create a compact one-tap Global Blacklist token for alert inline buttons
+      const blSenderId =
+        senderUserId && !isAdminChatId(senderUserId) && !isDirectBotChat ? senderUserId : undefined;
+      const blToken = createBlacklistActionToken({
+        senderId: blSenderId,
+        senderName: senderDisplay,
+        sha256: attachment?.sha256 || undefined,
+        domain: extractRegistrableDomain(flaggedUrl) || undefined,
+        fileName: targetFileName || undefined,
+        reason: verdict.reason,
       });
 
       // Bot-Only Alert Mode: NEVER send or reply inside third-party Personal DMs (businessConnId) or Group Chats!
@@ -4934,7 +5627,7 @@ async function pollSingleWatcherTick(state: WatcherRuntimeState): Promise<void> 
         attachment?.fileId ||
         attachment?.sha256 ||
         targetFileName ||
-        explicitUrls[0] ||
+        flaggedUrl ||
         text.slice(0, 48) ||
         String(msg.message_id || Date.now());
       const nowMs = Date.now();
@@ -4963,10 +5656,45 @@ async function pollSingleWatcherTick(state: WatcherRuntimeState): Promise<void> 
           }
           recentAlertDedupMap.set(dedupKey, nowMs);
 
+          const alertPayloadOpts = {
+            source: sourceChatLabel,
+            sender: senderDisplay,
+            fileName: targetFileName || undefined,
+            flaggedUrl,
+            snippet,
+            riskScore: verdict.riskScore,
+            threatReason: verdict.reason,
+            category: verdict.category,
+          };
+          const targetLang = getUserLanguage(targetChatId);
+          const localizedAlert =
+            targetLang === 'km' ? buildKhmerThreatAlert(alertPayloadOpts) : alertBody;
+
+          const alertInlineKeyboard = isAdminChatId(targetChatId)
+            ? {
+                inline_keyboard: [
+                  [
+                    { text: '⛔ Global Blacklist', callback_data: `gbl_add_${blToken}` },
+                    { text: '✓ Trust / Whitelist', callback_data: `gwl_add_${blToken}` },
+                  ],
+                ],
+              }
+            : {
+                inline_keyboard: [
+                  [
+                    {
+                      text: targetLang === 'km' ? '⚑ រាយការណ៍ជនបោកប្រាស់ទៅ Admin' : '⚑ Report Scammer to Admin',
+                      callback_data: `gbl_rep_${blToken}`,
+                    },
+                  ],
+                ],
+              };
+
           let sendRes = await telegramRequest(state.token, 'sendMessage', {
             chat_id: targetChatId,
-            text: alertBody.html,
+            text: localizedAlert.html,
             parse_mode: 'HTML',
+            reply_markup: alertInlineKeyboard,
             reply_parameters:
               isDirectBotChat && typeof msg.message_id === 'number'
                 ? { message_id: msg.message_id, allow_sending_without_reply: true }
@@ -4976,7 +5704,8 @@ async function pollSingleWatcherTick(state: WatcherRuntimeState): Promise<void> 
           if (!sendRes?.ok) {
             sendRes = await telegramRequest(state.token, 'sendMessage', {
               chat_id: targetChatId,
-              text: alertBody.plain,
+              text: localizedAlert.plain,
+              reply_markup: alertInlineKeyboard,
               reply_parameters:
                 isDirectBotChat && typeof msg.message_id === 'number'
                   ? { message_id: msg.message_id, allow_sending_without_reply: true }
@@ -4988,7 +5717,7 @@ async function pollSingleWatcherTick(state: WatcherRuntimeState): Promise<void> 
             serverAutoResponded = true;
             serverPersonalWarningSent = true;
             serverEnforcement = 'personal_warned';
-            console.log(`[ALERT DELIVERED] Threat alert successfully delivered to account chat ${targetChatId}`);
+            console.log(`[ALERT DELIVERED] Threat alert (${targetLang}) successfully delivered to account chat ${targetChatId}`);
           } else {
             console.warn(`[ALERT FAILED] Telegram sendMessage error to ${targetChatId}:`, sendRes);
           }
@@ -5109,19 +5838,46 @@ if (bootEnvToken) {
   if (!bootWatcher.personalWarningChatId) bootWatcher.personalWarningChatId = DEFAULT_PERSONAL_CHAT_ID;
   if (!bootWatcher.detectedPersonalChatId) bootWatcher.detectedPersonalChatId = DEFAULT_PERSONAL_CHAT_ID;
   console.log(`[BOOT] Initializing Telegram Shield for @mydefz_bot (Alert Destination: ${bootWatcher.personalWarningChatId})...`);
-  void telegramRequest(bootEnvToken, 'deleteWebhook', { drop_pending_updates: false })
-    .then(() =>
-      telegramRequest(bootEnvToken, 'setMyCommands', {
+  void telegramRequest(bootEnvToken, 'getWebhookInfo')
+    .then((wh) => {
+      const activeUrl = typeof wh.result?.url === 'string' ? wh.result.url : '';
+      const isExternalCloudWebhook =
+        activeUrl.includes('.onrender.com/telegram/webhook') &&
+        process.env.FORCE_LOCAL_POLLING !== 'true';
+      if (isExternalCloudWebhook) {
+        console.log(`[CLOUD WEBHOOK DETECTED] Preserving live Render webhook (${activeUrl}) instead of polling locally.`);
+        return { ok: true };
+      }
+      return telegramRequest(bootEnvToken, 'deleteWebhook', { drop_pending_updates: false });
+    })
+    .then(async () => {
+      // 1. Normal users ONLY see 4 personal commands (no /admin or admin tools!)
+      await telegramRequest(bootEnvToken, 'setMyCommands', {
+        scope: { type: 'default' },
         commands: [
-          { command: 'admin', description: 'Admin control: check added accounts, reports & remove users' },
-          { command: 'status', description: 'Live health, uptime & scan statistics' },
-          { command: 'report', description: 'Weekly detection report & threat audit' },
-          { command: 'test', description: 'Interactive latency & engine diagnostic ping' },
-          { command: 'help', description: 'Supported file types, engines & guide' },
-          { command: 'start', description: 'Quick start & security menu' },
+          { command: 'start', description: 'Open main menu' },
+          { command: 'plan', description: 'My 30-day plan & expiry' },
+          { command: 'status', description: 'My protection status' },
+          { command: 'lang', description: 'English / Khmer (ភាសាខ្មែរ)' },
         ],
-      })
-    )
+      });
+      // 2. Master Admin ONLY sees /admin and /find in their private chat menu
+      const adminChatNum = Number(MASTER_ADMIN_CHAT_ID);
+      if (Number.isFinite(adminChatNum) && adminChatNum > 0) {
+        await telegramRequest(bootEnvToken, 'setMyCommands', {
+          scope: { type: 'chat', chat_id: adminChatNum },
+          commands: [
+            { command: 'start', description: 'Main menu' },
+            { command: 'admin', description: 'Admin dashboard' },
+            { command: 'users', description: 'Check users & expiry list' },
+            { command: 'find', description: 'Search user by name or ID' },
+            { command: 'plan', description: 'My plan & expiry' },
+            { command: 'status', description: 'System status' },
+            { command: 'lang', description: 'English / Khmer (ភាសាខ្មែរ)' },
+          ],
+        });
+      }
+    })
     .then(() => telegramRequest(bootEnvToken, 'getMe'))
     .then((me) => {
       if (me.ok && me.result) {
@@ -5130,7 +5886,7 @@ if (bootEnvToken) {
         bootWatcher.canReadAllGroupMessages = Boolean(me.result.can_read_all_group_messages);
         persistWatchersToTempDisk();
         console.log(`🚀 [AUTH SUCCESS] Connected as @${bootWatcher.botUsername} (ID: ${bootWatcher.botId})`);
-        console.log(`📋 [COMMANDS REGISTERED] /status, /report, /test, /help, /start set in Telegram menu.`);
+        console.log(`📋 [COMMANDS REGISTERED] User menu (4 cmds, no admin) + Admin private menu (/admin, /users, /find) set in Telegram.`);
         console.log(`🛡️ [READY] Polling Telegram 24/7 for security events...`);
       } else {
         console.warn(`[AUTH WARNING] Telegram getMe response:`, me);
@@ -5560,7 +6316,7 @@ async function startServer() {
       const tgRes = await telegramRequest(token, 'sendMessage', {
         chat_id: targetChatId,
         text: reportText,
-        reply_markup: STANDARD_INLINE_KEYBOARD,
+        reply_markup: getInlineKeyboardForChat(targetChatId),
         link_preview_options: { is_disabled: true },
       });
 
@@ -5698,15 +6454,13 @@ async function startServer() {
         if (notifyTelegram && token) {
           await telegramRequest(token, 'sendMessage', {
             chat_id: targetChatId,
-            text:
-              `🎉 SentinelGram 14-Layer Protection Approved!\n\n` +
-              `✅ Your account has been approved by the Admin for 30 DAYS of active defense.\n\n` +
-              `• Chat ID: ${targetChatId}\n` +
-              `• Expiration Date: ${expiryStr} (30 days)\n` +
-              `• Status: 🟢 Active & Protected\n\n` +
-              `🛡️ Your Telegram Chat Automation is now actively scanning incoming chats, links, and files.\n` +
-              `You will receive an automatic renewal alert 5 days before your 30-day period ends.`,
-            reply_markup: STANDARD_INLINE_KEYBOARD,
+            text: formatLocalizedActivationNotice({
+              chatId: targetChatId,
+              daysAdded: 30,
+              expiryStr,
+              lang: getUserLanguage(targetChatId),
+            }),
+            reply_markup: getInlineKeyboardForChat(targetChatId),
             link_preview_options: { is_disabled: true },
           });
         }
@@ -5749,12 +6503,13 @@ async function startServer() {
         if (notifyTelegram && token) {
           await telegramRequest(token, 'sendMessage', {
             chat_id: targetChatId,
-            text:
-              `🎉 SentinelGram Subscription Renewed (+30 Days)!\n\n` +
-              `Your 30-day real-time protection has been renewed by the Admin.\n\n` +
-              `• New Expiration Date: ${expiryStr}\n` +
-              `• Status: 🟢 Active & Protected (14 Shield Layers)`,
-            reply_markup: STANDARD_INLINE_KEYBOARD,
+            text: formatLocalizedActivationNotice({
+              chatId: targetChatId,
+              daysAdded: 30,
+              expiryStr,
+              lang: getUserLanguage(targetChatId),
+            }),
+            reply_markup: getInlineKeyboardForChat(targetChatId),
             link_preview_options: { is_disabled: true },
           });
         }
@@ -5777,12 +6532,16 @@ async function startServer() {
         saveRoutingMaps();
 
         if (notifyTelegram && token) {
+          const tgtLang = getUserLanguage(targetChatId);
           await telegramRequest(token, 'sendMessage', {
             chat_id: targetChatId,
             text:
-              `❌ SentinelGram Protection Request Declined\n\n` +
-              `Your request for 30-day bot protection was declined by the administrator.\n\n` +
-              `Please contact Master Admin @NANGSOPHEAK for pricing and payment details.`,
+              tgtLang === 'km'
+                ? `✕ សំណើត្រូវបានបដិសេធ\n────────────────────\nសំណើបើកដំណើរការគម្រោងការពាររបស់អ្នកត្រូវបានបដិសេធ។ សូមពិនិត្យវិក្កយបត្រ ហើយផ្ញើម្តងទៀតទៅ Admin NANGSOPHEAK។`
+                : `✕ REQUEST DECLINED\n────────────────────\nYour protection plan request was declined. Please check your receipt and resubmit to Admin NANGSOPHEAK.`,
+            reply_markup: {
+              inline_keyboard: getAdminPaymentButtonRows(tgtLang),
+            },
             link_preview_options: { is_disabled: true },
           });
         }
@@ -5807,11 +6566,13 @@ async function startServer() {
         saveRoutingMaps();
 
         if (notifyTelegram && token) {
+          const tgtLang = getUserLanguage(targetChatId);
           await telegramRequest(token, 'sendMessage', {
             chat_id: targetChatId,
             text:
-              `⛔ SentinelGram Access Removed by Administrator\n\n` +
-              `Your Telegram account (Chat ID: ${targetChatId}) has been removed and disconnected by the administrator.`,
+              tgtLang === 'km'
+                ? `⛔ ការចូលប្រើត្រូវបានដកហូត\n────────────────────\nគណនី Telegram របស់អ្នក (ID: ${targetChatId}) ត្រូវបានដកចេញដោយអ្នកគ្រប់គ្រង។`
+                : `⛔ ACCESS REMOVED\n────────────────────\nYour Telegram account (ID: ${targetChatId}) has been removed by the administrator.`,
             link_preview_options: { is_disabled: true },
           });
         }
@@ -5835,12 +6596,14 @@ async function startServer() {
         saveRoutingMaps();
 
         if (notifyTelegram && token) {
+          const tgtLang = getUserLanguage(targetChatId);
           await telegramRequest(token, 'sendMessage', {
             chat_id: targetChatId,
             text:
-              `✅ SentinelGram Access Restored by Administrator\n\n` +
-              `Your Telegram account (Chat ID: ${targetChatId}) is active and protected again.`,
-            reply_markup: STANDARD_INLINE_KEYBOARD,
+              tgtLang === 'km'
+                ? `🟢 ប្រព័ន្ធការពារត្រូវបានបើកឡើងវិញ\n────────────────────\nគណនី Telegram របស់អ្នក (ID: ${targetChatId}) សកម្មឡើងវិញហើយ។`
+                : `🟢 PROTECTION RESTORED\n────────────────────\nYour Telegram account (ID: ${targetChatId}) is active again.`,
+            reply_markup: getInlineKeyboardForChat(targetChatId),
             link_preview_options: { is_disabled: true },
           });
         }

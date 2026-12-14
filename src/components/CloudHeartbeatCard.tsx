@@ -219,7 +219,7 @@ export const CloudHeartbeatCard: React.FC<CloudHeartbeatCardProps> = ({
         </div>
 
         <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
-          Render's free tier sleeps after 15 minutes of zero web traffic. SentinelGram now automatically auto-detects your Render URL and pulses every 3 minutes. For 100% external backup, add this endpoint to <strong className="text-sky-800 dark:text-sky-300">Cron-Job.org</strong> or UptimeRobot:
+          Render&apos;s free plan includes <strong className="text-sky-800 dark:text-sky-300">750 free hours/month</strong> across all free services. In <strong className="text-sky-800 dark:text-sky-300">Webhook Mode</strong> (auto-enabled on Render), Telegram wakes your bot on demand so you never exhaust the monthly quota. If you run only 1 service and prefer zero cold-start with polling, add your <code className="font-mono">/healthz</code> URL to <strong className="text-sky-800 dark:text-sky-300">Cron-Job.org</strong> or UptimeRobot:
         </p>
 
         <div className="flex items-center gap-2">
